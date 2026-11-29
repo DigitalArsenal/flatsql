@@ -141,12 +141,30 @@ try {
     const uroot=path.join(root,'unlimited');
     let udb=await FlatSQL.open({root:uroot,rowCacheBytes:65536});
     assert.deepEqual(await udb.capabilities(),{unlimitedRelations:true});
-    await udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs,maxRows:0});
+    await assert.rejects(udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs,maxRows:0}),TypeError);
+    // No stated policy: every record stays visible, also past the 400,000 the API once kept by default.
+    await udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs});
     await udb.ingest('GJN',record,{source:'unlimited-check',provider:'external-flatc'});
+    const template=converter.generateBinary(schema.GJN,JSON.stringify({FEATURES:[{ID:'nocap-0000000',HAS_GEOMETRY:false}]}),{sizePrefix:true,unknownJson:false,strictJson:true});
+    const digits=Buffer.from(template).indexOf('nocap-0000000')+6, many=400001;
+    const distinct=(from,n)=>{const out=new Uint8Array(template.length*n);
+      for(let i=0;i<n;i++){out.set(template,i*template.length);const d=String(from+i).padStart(7,'0');for(let j=0;j<7;j++)out[i*template.length+digits+j]=d.charCodeAt(j);}
+      return out;};
+    for(let at=0;at<many;at+=8192)await udb.ingest('GJN',distinct(at,Math.min(8192,many-at)),{source:'unlimited-check'});
+    assert.equal(rows(await udb.execute(request('SELECT COUNT(*) FROM GJN')))[0][0].INT_VALUE,many+1);
     await udb.close();
     udb=await FlatSQL.open({root:uroot,rowCacheBytes:65536});
-    assert.equal(rows(await udb.execute(request('SELECT COUNT(*) FROM GJN')))[0][0].INT_VALUE,1);
-    await assert.rejects(udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs,maxRows:100}),e=>e.status===-5);
+    await udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs});
+    assert.equal(rows(await udb.execute(request('SELECT COUNT(*) FROM GJN')))[0][0].INT_VALUE,many+1);
+    assert.equal(rows(await udb.execute(request("SELECT COUNT(*) FROM GJN WHERE _cid = (SELECT _cid FROM GJN ORDER BY _rowid LIMIT 1)")))[0][0].INT_VALUE,1);
+    await assert.rejects(udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs,retainNewest:100}),e=>e.status===-5);
+    await udb.close();
+    // A newest-N policy is stated on purpose, and only then does SQL see fewer records than were stored.
+    const nroot=path.join(root,'newest');
+    udb=await FlatSQL.open({root:nroot});
+    await udb.registerSchema({name:'GJN',fileIdentifier:'$GJN',bfbs,retainNewest:100});
+    await udb.ingest('GJN',distinct(0,150),{source:'newest-check'});
+    assert.equal(rows(await udb.execute(request('SELECT COUNT(*) FROM GJN')))[0][0].INT_VALUE,100);
     await udb.close();
   }
   if(packageRoot) {

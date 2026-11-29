@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.12.16
+
+- The JavaScript API has no default row bound. `registerSchema` used to bound
+  every type to its newest 400,000 records when the caller named no `maxRows`,
+  so a store that took more records stopped showing its oldest ones to SQL
+  without any error (stack issue 1355: a console place store loaded with a
+  school list lost every city, airport and space site from its queries).
+  Now every stored record is visible unless the caller states a newest-N
+  retention policy on purpose with `retainNewest: N`. `maxRows` is refused
+  with a TypeError naming `retainNewest`. A registration without
+  `retainNewest` checks the unlimited-relation capability first and promotes
+  the store to layout 2 (3.12.12), so an existing bounded registration becomes
+  unlimited the next time it is registered; a type registered unlimited cannot
+  be registered bounded again.
+- The engine's own bound for a native host that sends neither tag 13 nor a
+  positive tag 10 is unchanged (10,000); the JavaScript API never sends that.
+- The unified E2E stores 400,002 distinct records with no policy and finds all
+  of them, the oldest by CID, again after a reopen; a type with
+  `retainNewest: 100` shows 100 of 150.
+- The WASM artifact is unchanged.
+
 ## 3.12.15
 
 - An allocation the engine cannot make no longer aborts it for work that can

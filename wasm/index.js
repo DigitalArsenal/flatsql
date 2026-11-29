@@ -124,15 +124,19 @@ export class FlatSQL {
     try { return { unlimitedRelations: ((await this.#host.call('flatsql_capabilities')) & 1) !== 0 }; }
     catch { return { unlimitedRelations: false }; }
   }
-  async registerSchema({ name, fileIdentifier, bfbs, indexRules = '', maxRecordBytes = 16 * 1024 * 1024, maxRows = 400000, fullText = false }) {
+  // Every stored record is visible to SQL unless the caller states a newest-N
+  // retention policy (retainNewest) on purpose. There is no default bound.
+  async registerSchema({ name, fileIdentifier, bfbs, indexRules = '', maxRecordBytes = 16 * 1024 * 1024, retainNewest, fullText = false, ...rest }) {
     this.#assertOpen(); bytes(bfbs);
-    integer(maxRecordBytes,'maxRecordBytes',8,128*1024*1024);integer(maxRows,'maxRows',0,0xffffffff);
-    if(maxRows===0 && !(await this.capabilities()).unlimitedRelations) throw new Error('Engine lacks unlimited relation support');
+    if('maxRows' in rest)throw new TypeError('registerSchema has no maxRows: every record is visible unless retainNewest states a newest-N policy');
+    integer(maxRecordBytes,'maxRecordBytes',8,128*1024*1024);
+    if(retainNewest!==undefined)integer(retainNewest,'retainNewest',1,0xffffffff);
+    if(retainNewest===undefined && !(await this.capabilities()).unlimitedRelations) throw new Error('Engine lacks unlimited relation support');
     if(typeof fileIdentifier!=='string')throw new TypeError('A four-byte file identifier is required');
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || encoder.encode(fileIdentifier).length !== 4) throw new TypeError('Schema name and four-byte file identifier are required');
     const spec = control([[1, name], [2, fileIdentifier], [3, bfbs], [4, indexRules], [5, maxRecordBytes, 8],
-      [6, 4 * 1024 * 1024, 8], [7, 3], [8, 4096], [10, maxRows], [12, fullText ? 1 : 0, 1],
-      ...(maxRows===0 ? [[13, 1, 1]] : [])]);
+      [6, 4 * 1024 * 1024, 8], [7, 3], [8, 4096], [10, retainNewest ?? 0], [12, fullText ? 1 : 0, 1],
+      ...(retainNewest===undefined ? [[13, 1, 1]] : [])]);
     await this.#withBytes(spec, async p => check(await this.#host.call('flatsql_register_type', p, spec.length)));
   }
   ingest(type, frames, options = {}) { return this.#records(1, type, frames, options); }
