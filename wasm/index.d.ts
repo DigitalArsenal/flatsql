@@ -40,8 +40,11 @@ export interface BinarySchema {
   bfbs: Uint8Array;
   indexRules?: string;
   maxRecordBytes?: number;
-  /** Zero requests capability-checked unlimited visibility. */
-  maxRows?: number;
+  /**
+   * A newest-N retention policy, stated on purpose: SQL sees only the newest N
+   * records of the type. Absent: every stored record is visible (no default bound).
+   */
+  retainNewest?: number;
   fullText?: boolean;
 }
 export interface IngestOptions extends QueryOptions {

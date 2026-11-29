@@ -8,7 +8,9 @@ row-order cache also replaces some retained-memory access with file reads.
 is a uint8: 1 explicitly requests unlimited visibility. Tag 10 is a uint32:
 a positive value selects the newest-N policy; zero or an absent tag retains
 the historical default. An absent or zero tag 13 preserves bounded behavior.
-The JavaScript API accepts `maxRows: 0` only after checking the capability.
+The JavaScript API registers every type unlimited unless the caller states
+`retainNewest: N`, and checks the capability first (an engine without it is
+refused, never silently bounded).
 COUNT, raw-record output, source aliases, and ordinary SQL use the same policy.
 Binary-collated `_cid = ?` predicates use the durable reader's CID index.
 

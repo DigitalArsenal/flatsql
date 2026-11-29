@@ -17,11 +17,15 @@ copy as described in `cpp/src/p4/FORMAT.md`. It is not a normal open mode.
   reflection schema. Type names are SQL identifiers, up to 64 characters; the
   file identifier is four bytes. Indexed extraction rules and full-text
   indexing are schema configuration, executed inside the guest.
-- `maxRows: 0` requests complete SQL visibility after a capability check and
-  promotes the store to layout 2. Positive values retain bounded relations.
-  Native type-spec tag 13 value 1 requests unlimited visibility; tag 10 zero
-  or omission retains the historical default. Layout-1-only engines refuse a
-  promoted store. Back up before selecting unlimited visibility.
+- Every stored record of a registered type is visible to SQL: the JavaScript
+  API has no default row bound. The registration sends type-spec tag 13 value
+  1 after a capability check and promotes the store to layout 2.
+  `retainNewest: N` (a positive integer) states a newest-N retention policy on
+  purpose: SQL then sees only the newest N records of the type, and the older
+  ones stay stored and reachable by CID. `maxRows` is refused. Native hosts
+  that send neither tag 13 nor a positive tag 10 still get the engine's
+  historical bound (10,000). Layout-1-only engines refuse a promoted store, and
+  a type registered unlimited cannot be registered bounded again.
 - `rowCacheBytes` controls shared row-order pages, verification metadata, views
   and run descriptors (32 MiB default,
   16 KiB minimum). Status -15 identifies cache admission blocked by pinned
