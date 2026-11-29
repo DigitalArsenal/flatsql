@@ -8,9 +8,16 @@ set(FLATSQL_P4_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
 get_filename_component(FLATSQL_P4_ROOT_DIR "${FLATSQL_P4_ROOT_DIR}" ABSOLUTE)
 get_filename_component(FLATSQL_P4_FB_ABS "${FLATBUFFERS_DIR}" ABSOLUTE)
 
+# The release engine's linear-memory ceiling: 4 GiB, the wasm32 maximum (stack
+# #1347: a 43 GB store's DAG caches alone passed 2 GiB). The linker's
+# --max-memory and the heap gauge (FLATSQL_LINEAR_MEMORY_MAX,
+# src/p4/heap_gauge.h) read this one value.
+set(FLATSQL_P4_MAX_MEMORY 4294967296)
+
 # Reproducible bytes: no build paths in the output, no asserts.
 set(FLATSQL_P4_WASM_FLAGS
     -pthread -matomics -mbulk-memory -fno-exceptions
+    -DFLATSQL_LINEAR_MEMORY_MAX=${FLATSQL_P4_MAX_MEMORY}
     -ffile-prefix-map=${FLATSQL_P4_ROOT_DIR}=flatsql
     -ffile-prefix-map=${FLATSQL_P4_FB_ABS}=flatbuffers
     -ffile-prefix-map=${WASI_SDK_PREFIX}=wasi-sdk
@@ -73,7 +80,7 @@ target_compile_options(flatsql_p4_wasm PRIVATE ${FLATSQL_P4_WASM_FLAGS} -Wall -W
 flatsql_p4_use_sds(flatsql_p4_wasm)
 target_link_libraries(flatsql_p4_wasm PUBLIC sqlite3_p4_wasm)
 
-# Shared memory imported as env.memory, shared, at most 32768 pages (2 GiB).
+# Shared memory imported as env.memory, shared, at most 65536 pages (4 GiB).
 # The initial size is the smallest memory a host may pass; a host grows the
 # heap before flatsql_start with flatsql_alloc/free.
 set(FLATSQL_P4_THREADS_LINK
@@ -85,7 +92,7 @@ set(FLATSQL_P4_THREADS_LINK
     -Wl,--import-memory
     -Wl,--export-memory
     -Wl,--shared-memory
-    -Wl,--max-memory=2147483648
+    -Wl,--max-memory=${FLATSQL_P4_MAX_MEMORY}
     -Wl,--initial-memory=33554432
     -Wl,-z,stack-size=1048576
 )

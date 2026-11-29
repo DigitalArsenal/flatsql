@@ -77,7 +77,7 @@ assert.deepEqual(WebAssembly.Module.exports(module).map(e => `${e.name}:${e.kind
 ].sort());
 const memory = importedMemory(bytes);
 assert.equal(memory?.module, 'env'); assert.equal(memory?.field, 'memory');
-assert.equal(memory?.shared, true); assert.equal(memory?.maximum, 32768);
+assert.equal(memory?.shared, true); assert.equal(memory?.maximum, 65536);
 assert.ok(memory.initial >= 512);
 for (const removed of ['geo_from_geojson','geo_as_geojson','geo_from_text','geo_as_text','JSONPath'])
   assert.equal(Buffer.from(bytes).includes(Buffer.from(removed)), false, `${removed} remains in the binary`);

@@ -5,8 +5,12 @@
 // is folded again while it stays due.
 #include "checkpoint.h"
 #include "dag.h"
+#include "alloc_stage.h"
+#include "heap_gauge.h"
+#include <cstdio>
 
 namespace flatsql { namespace p4 {
+thread_local AllocStage gAllocStage;
 std::function<void(Feed*)> checkpointPreparedHook;
 
 namespace {
@@ -85,12 +89,17 @@ void checkpointLoop(Engine* e) {
           // A checkpoint to prepare goes first.
           if(e->ckQ.empty()) { f=e->fsgQ.front(); e->fsgQ.pop_front(); verify=true; }
           else { f=e->ckQ.front(); e->ckQ.pop_front(); } }
+        AllocStageScope feedScope(verify?"row-order verification":"checkpoint preparation",&f->path);
         if(verify) { verifyFeed(f); continue; }
         std::shared_ptr<CheckpointPlan> plan; std::string err;
         const int32_t rc=prepare(f,&plan,&err);
+        // A short heap (heap_gauge.h) waits ten minutes, not one second.
+        if(rc==FLATSQL_E_BUDGET)
+            std::fprintf(stderr,"[flatsql] checkpoint of %s deferred ten minutes: the engine heap holds %llu of %llu bytes\n",
+                         f->path.c_str(),(unsigned long long)heapInUse(),(unsigned long long)heapCeiling());
         { std::lock_guard<std::mutex> g(f->type->mu);
           f->checkpointPreparing=false;
-          if(rc==FLATSQL_OK) f->checkpointPlan=std::move(plan); else f->checkpointRetryAt=monoNs()+1000000000ull; }
+          if(rc==FLATSQL_OK) f->checkpointPlan=std::move(plan); else f->checkpointRetryAt=monoNs()+(rc==FLATSQL_E_BUDGET?600000000000ull:1000000000ull); }
         if(rc==FLATSQL_OK) e->wake(e->firstOfClass[1]+f->type->owner);
     }
 }

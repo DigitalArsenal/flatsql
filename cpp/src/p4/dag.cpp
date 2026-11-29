@@ -1,4 +1,5 @@
 #include "dag.h"
+#include "heap_gauge.h"
 #include "ipld.h"
 #include "sds_frames.h"
 #include "checkpoint.h"
@@ -455,7 +456,10 @@ int32_t build(Feed* feed,Stream* stream,uint64_t previous,uint64_t end,DagSnapsh
     // in either drops the generation's cache: the next build replays the
     // stream from its start, as after a reopen.
     const auto discard=[&](int32_t rc) { feed->dagHistory->generations.erase(stream->gen); return rc; };
+    // The cache holds about 40 bytes per live record (stack #1347): a build
+    // that would run the heap short drops it and answers FLATSQL_E_BUDGET.
     for(auto it=tail.rbegin();it!=tail.rend();++it) {
+        if(heapShort()) { if(err) *err="DAG cache: the engine heap is short ("+stream->path+")"; return discard(FLATSQL_E_BUDGET); }
         Meta m; int32_t rc=readMeta(stream,*it,end,&m); if(rc!=FLATSQL_OK) return rc;
         rc=apply(s,m,&digests); if(rc!=FLATSQL_OK) return discard(rc);
     }
