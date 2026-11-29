@@ -5,7 +5,9 @@
 #include "checkpoint.h"
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <unordered_set>
+#include "flatsql/flatsql_io.h"
 
 namespace flatsql { namespace p4 {
 namespace {
@@ -33,23 +35,38 @@ uint64_t prefixOf(const Digest& d) {
 // array it was replacing). The first block grows as a vector does, up to
 // 65,536 elements, so a small feed holds only what it uses (an engine holds
 // one of these per feed); every later block is allocated whole.
+//
+// A large array keeps most of its full blocks in a scratch file (stack #1366:
+// one 18.9-million-record feed held 757 MB here). Once attach() names the
+// file, trim() writes full blocks out and frees them; an access loads a block
+// back. trim() is the only eviction, called where no reference into the
+// array is held (between rows, frames and units), so a reference taken by
+// operator[] stays valid until the next trim. A block that cannot be written
+// stays in memory; one that cannot be read back sets failed(), and the cache's
+// owner drops the cache, as for any other build failure.
 template<class T> class Blocks {
+    static_assert(std::is_trivially_copyable<T>::value,"a spilled block is its bytes");
 public:
+    Blocks()=default;
+    Blocks(const Blocks&)=delete;
+    Blocks& operator=(const Blocks&)=delete;
+    ~Blocks() { detach(); }
     size_t size() const { return n_; }
     bool empty() const { return !n_; }
-    T& operator[](size_t i) { return blocks_[i>>kShift][i&kMask]; }
-    const T& operator[](size_t i) const { return blocks_[i>>kShift][i&kMask]; }
+    bool failed() const { return failed_; }
+    T& operator[](size_t i) { Block& b=load(i>>kShift); b.dirty=true; return b.data[i&kMask]; }
+    const T& operator[](size_t i) const { return load(i>>kShift).data[i&kMask]; }
     T& back() { return (*this)[n_-1]; }
     const T& back() const { return (*this)[n_-1]; }
     void push_back(const T& v) {
-        if((n_>>kShift)==blocks_.size()) { blocks_.emplace_back(); if(n_) blocks_.back().reserve(kSize); }
-        blocks_.back().push_back(v); ++n_;
+        if((n_>>kShift)==blocks_.size()) { blocks_.emplace_back(); if(n_) blocks_.back().data.reserve(kSize); }
+        Block& b=load(blocks_.size()-1); b.dirty=true; b.data.push_back(v); ++n_;
     }
     // Keeps the first n elements and frees the blocks past them.
     void truncate(size_t n) {
         if(n>=n_) return;
         n_=n; blocks_.resize((n_+kSize-1)>>kShift);
-        if(!blocks_.empty()) blocks_.back().resize(n_-((blocks_.size()-1)<<kShift));
+        if(!blocks_.empty()) { Block& b=load(blocks_.size()-1); b.dirty=true; b.data.resize(n_-((blocks_.size()-1)<<kShift)); }
     }
     // The first index whose element is not less than key.
     template<class K,class Less> size_t lowerBound(const K& key,Less less) const {
@@ -57,9 +74,54 @@ public:
         while(lo<hi) { const size_t mid=lo+(hi-lo)/2; if(less((*this)[mid],key)) lo=mid+1; else hi=mid; }
         return lo;
     }
+    // Names the scratch file full blocks may be written to.
+    void attach(const std::string& path) { detach(); path_=path; }
+    // Keeps at most `keep` full blocks in memory besides the last one (the
+    // append point), the most recently used; writes the others out.
+    void trim(size_t keep) const {
+        if(path_.empty() || blocks_.size()<2) return;
+        std::vector<size_t> resident;
+        for(size_t i=0;i+1<blocks_.size();i++) if(!blocks_[i].data.empty()) resident.push_back(i);
+        if(resident.size()<=keep) return;
+        std::sort(resident.begin(),resident.end(),[&](size_t a,size_t b){ return blocks_[a].used>blocks_[b].used; });
+        for(size_t k=keep;k<resident.size();k++) evict(resident[k]);
+    }
 private:
     static constexpr size_t kShift=16,kSize=size_t(1)<<kShift,kMask=kSize-1;
-    std::vector<std::vector<T>> blocks_; size_t n_=0;
+    static constexpr size_t kBlockBytes=kSize*sizeof(T);
+    struct Block { std::vector<T> data; bool written=false,dirty=false; uint64_t used=0; };
+    Block& load(size_t b) const {
+        Block& x=blocks_[b]; x.used=++tick_;
+        if(!x.data.empty() || !x.written) return x;
+        x.data.resize(kSize);
+        const int32_t got=open()?flatsql_io_read(handle_,x.data.data(),int32_t(kBlockBytes),double(b*kBlockBytes)):-1;
+        if(got!=int32_t(kBlockBytes)) failed_=true;  // the zeroes stand in; the owner drops the cache
+        x.dirty=false;
+        return x;
+    }
+    void evict(size_t b) const {
+        Block& x=blocks_[b];
+        if(x.data.size()!=kSize) return;  // only full blocks leave memory
+        if(x.dirty || !x.written) {
+            if(!open() || flatsql_io_write(handle_,x.data.data(),int32_t(kBlockBytes),double(b*kBlockBytes))!=int32_t(kBlockBytes)) return;
+            x.written=true; x.dirty=false;
+        }
+        std::vector<T>().swap(x.data);
+    }
+    bool open() const {
+        if(handle_>=0) return true;
+        if(path_.empty()) return false;
+        handle_=flatsql_io_open(path_.data(),int32_t(path_.size()),
+                                FLATSQL_IO_READ|FLATSQL_IO_WRITE|FLATSQL_IO_CREATE|FLATSQL_IO_TRUNC|FLATSQL_IO_DELETE_ON_CLOSE|FLATSQL_IO_CREATE_PARENTS);
+        return handle_>=0;
+    }
+    void detach() {
+        if(handle_>=0) { flatsql_io_close(handle_); handle_=-1; flatsql_io_open(path_.data(),int32_t(path_.size()),FLATSQL_IO_UNLINK); }
+        path_.clear();
+    }
+    mutable std::vector<Block> blocks_; size_t n_=0;
+    mutable uint64_t tick_=0; mutable int32_t handle_=-1; mutable bool failed_=false;
+    std::string path_;
 };
 struct Large { std::string cid,node; std::vector<Digest> leaves; };
 // A derived dag-pb node: only its CID, encoded size and unit stay resident;
@@ -74,6 +136,9 @@ struct Unit {
 };
 // Live rows by rid: appends arrive in rid order (a sorted array); the few
 // out-of-order rids (moves keep their seq) go to a side map.
+// Full blocks a spilled array keeps in memory while a build works (stack
+// #1366); between builds it keeps only its append block.
+constexpr size_t kWorkingBlocks=8;
 class LiveRows {
 public:
     struct Row { uint64_t rid=0; uint32_t frame=UINT32_MAX,unit=0; };
@@ -94,7 +159,10 @@ public:
             if(sorted_[i].frame!=UINT32_MAX) { sorted_[i].frame=UINT32_MAX; ++dead_; }
             if(dead_>sorted_.size()/2) {
                 size_t kept=0;
-                for(size_t j=0;j<sorted_.size();j++) if(sorted_[j].frame!=UINT32_MAX) sorted_[kept++]=sorted_[j];
+                for(size_t j=0;j<sorted_.size();j++) {
+                    if(!(j&0xffff)) sorted_.trim(kWorkingBlocks);  // a block boundary: no reference held
+                    if(sorted_[j].frame!=UINT32_MAX) sorted_[kept++]=sorted_[j];
+                }
                 sorted_.truncate(kept); dead_=0;
             }
             return;
@@ -108,6 +176,9 @@ public:
         for(auto it=late_.lower_bound(lo);it!=late_.end() && it->first<=hi;++it) out.push_back(it->first);
         std::sort(out.begin(),out.end()); return out;
     }
+    void attach(const std::string& path) { sorted_.attach(path); }
+    void trim(size_t keep) const { sorted_.trim(keep); }
+    bool failed() const { return sorted_.failed(); }
 private:
     size_t at(uint64_t rid) const { return sorted_.lowerBound(rid,[](const Row& r,uint64_t x){ return r.rid<x; }); }
     Blocks<Row> sorted_; std::map<uint64_t,Row> late_; size_t dead_=0;
@@ -177,6 +248,12 @@ struct DagState {
     // Commits roots by the commit points builds stopped at (most recent kept).
     std::map<uint64_t,std::string> commitRoots;
 };
+namespace {
+// A safe point (no reference into the arrays is held): spill down to keep
+// full blocks per array (stack #1366).
+void settle(const DagState& s,size_t keep) { s.frames.trim(keep); s.live.trim(keep); }
+bool spillFailed(const DagState& s) { return s.frames.failed() || s.live.failed(); }
+}
 struct DagHistory {
     // Caches remain generation-scoped. A compaction must not erase drops
     // that the node has not yet read; after restart retained streams rebuild
@@ -300,6 +377,7 @@ int32_t apply(DagState& s,const Meta& m,UnitDigests* digests) {
         u.frameCount=uint32_t(added.size());
         digests->put(index,std::move(own));
         for(size_t i=0;i<rows;i++) {
+            if(!(i&1023)) settle(s,kWorkingBlocks);  // no reference into the arrays held here
             const auto* r=mb->ROWS()->Get(flatbuffers::uoffset_t(i)); const uint64_t rid=(r->SEQ()<<16)|r->ROW_J();
             if(const auto* old=s.live.find(rid)) { rc=eraseRow(s,*old,m.offset,nullptr,digests); if(rc!=FLATSQL_OK) return rc; }
             const uint32_t fi=frameAt(s,r->OFFSET()); if(fi==UINT32_MAX) return FLATSQL_E_CORRUPT;
@@ -309,9 +387,11 @@ int32_t apply(DagState& s,const Meta& m,UnitDigests* digests) {
         }
         if(mb->URLS()) for(const auto* url:*mb->URLS()) if(const auto* row=s.live.find((url->SEQ()<<16)|url->ROW_J())) s.units[index].targets.insert(row->unit);
         // Match the recovery writer's authoritative apply order.
+        size_t removals=0;
         if(mb->REMOVALS()) for(const auto* r:*mb->REMOVALS()) {
+            if(!(removals++&1023)) settle(s,kWorkingBlocks);
             if(r->ROW_J()!=UINT32_MAX) { if(const auto* row=s.live.find((r->SEQ()<<16)|r->ROW_J())) { rc=eraseRow(s,*row,m.offset,&s.units[index],digests); if(rc!=FLATSQL_OK) return rc; } }
-            else for(uint64_t rid:s.live.ofSeq(r->SEQ())) { rc=eraseRow(s,*s.live.find(rid),m.offset,&s.units[index],digests); if(rc!=FLATSQL_OK) return rc; }
+            else for(uint64_t rid:s.live.ofSeq(r->SEQ())) { if(!(removals++&1023)) settle(s,kWorkingBlocks); rc=eraseRow(s,*s.live.find(rid),m.offset,&s.units[index],digests); if(rc!=FLATSQL_OK) return rc; }
         }
         s.dirty.insert(index);
     }
@@ -340,6 +420,7 @@ int32_t updateTree(DagState& s,uint64_t through,UnitDigests* digests) {
     // pulls discover this new link block after a removal in a later unit.
     std::vector<IpldLink> links;
     for(size_t i:s.dirty) {
+        settle(s,kWorkingBlocks);  // between units: no reference into the arrays held
         auto& u=s.units[i];
         if(!u.linked) { u.node=Link{}; continue; }
         const int32_t rc=unitLinks(s,u,uint32_t(i),digests,&links); if(rc!=FLATSQL_OK) return rc;
@@ -405,6 +486,7 @@ private:
     }
     bool unit(const Unit& u,uint32_t index) {
         if(u.node.unit<from_) return true;
+        settle(s_,kWorkingBlocks);  // between units: no reference into the arrays held
         std::vector<IpldLink> links; if((rc_=unitLinks(s_,u,index,digests_,&links))!=FLATSQL_OK) return false;
         bool fresh=false; if(!node(ipldDagPb(links),u.node.unit,&fresh,&u.node.cid)) return false;
         if(!fresh) return true;
@@ -439,6 +521,11 @@ int32_t build(Feed* feed,Stream* stream,uint64_t previous,uint64_t end,DagSnapsh
         ptr=std::make_shared<DagState>(); ptr->gen=stream->gen;
         const auto& root=feed->type->e->cfg.root; ptr->path=stream->path;
         if(ptr->path.compare(0,root.size(),root)==0 && ptr->path.size()>root.size() && ptr->path[root.size()]=='/') ptr->path.erase(0,root.size()+1);
+        // The per-record arrays spill to scratch files under <root>/dagcache
+        // (stack #1366); they hold nothing the stream does not.
+        std::string rel=ptr->path; while(!rel.empty() && rel[0]=='/') rel.erase(0,1);
+        const std::string base=root+"/dagcache/"+rel+"."+std::to_string(stream->gen);
+        ptr->frames.attach(base+".frames"); ptr->live.attach(base+".rows");
     }
     // The acknowledged prefix is immutable. Keep only the chain's offsets,
     // then read/apply one metadata frame at a time in forward order. Keeping
@@ -462,9 +549,12 @@ int32_t build(Feed* feed,Stream* stream,uint64_t previous,uint64_t end,DagSnapsh
         if(heapShort()) { if(err) *err="DAG cache: the engine heap is short ("+stream->path+")"; return discard(FLATSQL_E_BUDGET); }
         Meta m; int32_t rc=readMeta(stream,*it,end,&m); if(rc!=FLATSQL_OK) return rc;
         rc=apply(s,m,&digests); if(rc!=FLATSQL_OK) return discard(rc);
+        if(spillFailed(s)) return discard(FLATSQL_E_IO);
+        settle(s,kWorkingBlocks);
     }
     if(!s.hasCheckpoint) return discard(FLATSQL_E_CORRUPT);
     if(const int32_t rc=updateTree(s,previous,&digests); rc!=FLATSQL_OK) return discard(rc);
+    if(spillFailed(s)) return discard(FLATSQL_E_IO);
     DagSnapshot result; result.through=previous; result.generation=stream->gen;
     const Link& commits=s.tree.back().front(); const Link segments=linkOf(segmentLinks(s),previous);
     s.commitRoots[previous]=commits.cid; while(s.commitRoots.size()>4096) s.commitRoots.erase(s.commitRoots.begin());
@@ -474,8 +564,10 @@ int32_t build(Feed* feed,Stream* stream,uint64_t previous,uint64_t end,DagSnapsh
     result.root=ipldCid(IpldDagPb,rootBytes.data(),rootBytes.size()); result.commitsRoot=commits.cid;
     if(closure) {
         Closure walk(s,&digests,end,&result.blocks,from);
-        if(!walk.root(rootLinks,dir,previous)) return walk.status()!=FLATSQL_OK?walk.status():FLATSQL_E_CORRUPT;
+        if(!walk.root(rootLinks,dir,previous)) { settle(s,0); return walk.status()!=FLATSQL_OK?walk.status():FLATSQL_E_CORRUPT; }
+        if(spillFailed(s)) return discard(FLATSQL_E_IO);
     }
+    settle(s,0);  // between builds only the append blocks stay in memory
     *out=std::move(result); return FLATSQL_OK;
 }
 // Read the three cache values in one SQLite snapshot, then pin that stream
@@ -593,6 +685,7 @@ int32_t liveOf(const DagState& s,Stream* stream,const std::unordered_set<std::st
     if(s.hasCheckpoint) probe(s.checkpoint.digest);
     for(const auto& r:s.segments) probe(r.digest);
     for(uint32_t index=0;index<s.units.size();index++) {
+        settle(s,kWorkingBlocks);  // between units: no reference into the arrays held
         const Unit& u=s.units[index];
         if(u.node.cid.empty()) continue;
         probe(u.metadata.digest);
@@ -607,7 +700,8 @@ int32_t liveOf(const DagState& s,Stream* stream,const std::unordered_set<std::st
             for(const auto& leaf:big.leaves) probe(leaf);
         }
     }
-    return FLATSQL_OK;
+    settle(s,0);
+    return spillFailed(s)?FLATSQL_E_IO:FLATSQL_OK;
 }
 }
 int32_t feedDagDrops(Feed* f,uint64_t from,std::vector<DagDrop>* out,std::string* err) {
