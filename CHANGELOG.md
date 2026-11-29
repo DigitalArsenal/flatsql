@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.12.15
+
+- An allocation the engine cannot make no longer aborts it for work that can
+  wait. The wasm build counts every C++ allocation (`operator new`), and with
+  SQLite's own counter that gives a heap gauge against the linear-memory
+  ceiling (`src/p4/heap_gauge.h`). The steps whose memory grows with the store
+  check it as they go: a feed's DAG cache build (about 40 bytes per live
+  record) and a checkpoint's tail walk and row-order pairs. When fewer than
+  384 MiB would be left they stop, keep nothing, and answer `FLATSQL_E_BUDGET`;
+  the checkpoint is tried again ten minutes later and says so on stderr.
+- The linear-memory ceiling is 4 GiB (65,536 pages), the wasm32 maximum, up
+  from 2 GiB. One value in `cmake/flatsql_p4_wasm.cmake` sets the linker's
+  `--max-memory` and the gauge. Hosts that grant less keep working and are not
+  guarded.
+- An allocation that does fail first prints its size, the linear memory, both
+  heaps and the step and feed it was in.
+- Found on a 43 GB store (stack issue 1347): its DAG caches held 1.7 GB, and the
+  checkpoint of an 18.9-million-row feed then failed an allocation at 2 GiB,
+  aborting the engine every 30 seconds.
+
 ## 3.12.14
 
 - The file-size pass (the T/ files' sizes for SUMMARY 4) and the quota pass

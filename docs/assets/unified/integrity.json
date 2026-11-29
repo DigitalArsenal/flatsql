@@ -1,13 +1,13 @@
 {
   "algorithm": "sha384",
-  "hash": "rnBtJXpqESONWmrKD0rJ2tSpLycMYrpn6R8ls14Gxxiquq99R9Bea2Dno38xcXvR",
-  "sri": "sha384-rnBtJXpqESONWmrKD0rJ2tSpLycMYrpn6R8ls14Gxxiquq99R9Bea2Dno38xcXvR",
-  "size": 3817113,
+  "hash": "ix7TBVZUSyWuti69959XTCsJQChnNfeGRTTqULAaMdL0jebakh+owEGFCDdaEb9z",
+  "sri": "sha384-ix7TBVZUSyWuti69959XTCsJQChnNfeGRTTqULAaMdL0jebakh+owEGFCDdaEb9z",
+  "size": 3819849,
   "files": {
     "flatsql.wasm": {
-      "sha256": "080f30246b32cc681545a288f7f63a11a6d9eb7594215afb79f381d220e74c1a",
-      "sri": "sha384-rnBtJXpqESONWmrKD0rJ2tSpLycMYrpn6R8ls14Gxxiquq99R9Bea2Dno38xcXvR",
-      "size": 3817113
+      "sha256": "9ab0710947ed379f41719ab0c94fa45fe425d4881a9bf790beed6375ef7c65b1",
+      "sri": "sha384-ix7TBVZUSyWuti69959XTCsJQChnNfeGRTTqULAaMdL0jebakh+owEGFCDdaEb9z",
+      "size": 3819849
     }
   }
 }

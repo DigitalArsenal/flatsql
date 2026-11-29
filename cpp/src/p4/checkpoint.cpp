@@ -1,4 +1,6 @@
 #include "checkpoint.h"
+#include "alloc_stage.h"
+#include "heap_gauge.h"
 #include "dag.h"
 #include "sds_frames.h"
 #include <algorithm>
@@ -178,6 +180,9 @@ bool onlySegments(Stream* stream,uint64_t from,uint64_t to) {
     return from==to;
 }
 // Metadata-only backward chain; unchanged latest entries retain their ROW_REF.
+// The walk grows with the tail (a fold after a checkpoint without row orders
+// walks the whole stream): it checks the heap gauge at every frame and stops
+// with FLATSQL_E_BUDGET, keeping nothing, when the heap runs short.
 struct TailChanges { std::map<uint64_t,uint64_t> rows; std::set<uint64_t> removed,removedSeqs; };
 int32_t changes(Stream* stream,uint64_t previous,uint64_t after,TailChanges* changes,CheckpointState* state,bool allRefs) {
     std::map<uint64_t,uint32_t> wanted;
@@ -201,6 +206,7 @@ int32_t changes(Stream* stream,uint64_t previous,uint64_t after,TailChanges* cha
         } else if(flatbuffers::BufferHasIdentifier(p,"$FSG")) { if(!VerifyFSGBuffer(v)) return FLATSQL_E_CORRUPT; prev=GetFSG(p)->PREVIOUS(); }
         else if(flatbuffers::BufferHasIdentifier(p,"$FCK")) { if(!VerifyFCKBuffer(v)) return FLATSQL_E_CORRUPT; prev=GetFCK(p)->PREVIOUS(); }
         else return FLATSQL_E_CORRUPT;
+        if(heapShort()) { *changes=TailChanges(); return FLATSQL_E_BUDGET; }
         if(at==0 || (!tail && wanted.empty() && changes->removedSeqs.empty())) break;
         if(prev>=at) return FLATSQL_E_CORRUPT; at=prev;
     }
@@ -286,9 +292,14 @@ int32_t rowOrders(Feed* f,Conn* c,Stream* stream,uint64_t previous,const Checkpo
     // A checkpoint without row orders for its rows (written before they
     // existed) is folded whole: the new segments cover every live row.
     const bool whole=old.counters.rows>0 && !checkpointHasRowOrders(old,kFsgSeq);
-    int32_t rc=changes(stream,previous,whole?0:old.appliedThrough,&tail,&scratch,true); if(rc!=FLATSQL_OK) return rc;
+    int32_t rc;
+    { AllocStageScope st("checkpoint row-order tail walk",nullptr); rc=changes(stream,previous,whole?0:old.appliedThrough,&tail,&scratch,true); }
+    if(rc!=FLATSQL_OK) return rc;
     if(tail.rows.empty()) return FLATSQL_OK;
     const bool hasObject=f->type->spec()->hasObject;
+    // The pairs, then their encoded segments (held until install).
+    if(heapShort(uint64_t(tail.rows.size())*sizeof(FsgPairV)*(hasObject?2:1)*2)) return FLATSQL_E_BUDGET;
+    AllocStageScope pairs("checkpoint row-order pairs",nullptr);
     bySeq->reserve(tail.rows.size());
     if(hasObject) byObject->reserve(tail.rows.size());
     auto add=[&](uint64_t rid,uint64_t ref,sqlite3_stmt* q,int k) {
@@ -519,7 +530,8 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
     CheckpointState& out=plan->state; out=CheckpointState();
     out.tombstones=old.tombstones;
     int32_t rc=appliedEnd(stream,previous,&out.appliedThrough); if(rc!=FLATSQL_OK) return rc;
-    rc=snapshot(f,c,stream,previous,old,counters,&out); if(rc!=FLATSQL_OK) { if(err) *err="checkpoint snapshot "+f->path; return rc; }
+    { AllocStageScope st("checkpoint snapshot",nullptr); rc=snapshot(f,c,stream,previous,old,counters,&out); }
+    if(rc!=FLATSQL_OK) { if(err) *err="checkpoint snapshot "+f->path; return rc; }
     out.segments=old.segments; out.checkpointBytes=old.checkpointBytes; out.commitsRoot=commitsRoot;
     SegmentData deltas[kFsgMaxKind+1];
     for(const auto& x:out.dictionary) { auto it=old.dictionary.find(x.first); if(it==old.dictionary.end() || it->second.text!=x.second.text) deltas[0].dictionary[x.first]=x.second; }
@@ -591,6 +603,7 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
             if(inputs.size()<4) break;
             std::sort(inputs.begin(),inputs.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return a.offset<b.offset;}); inputs.resize(4);
             if(kind>=kFsgSeq) { uint64_t n=0; for(const auto& d:inputs) n+=d.entries; if(n>mergeCap) break; }
+            AllocStageScope st("checkpoint segment merge",nullptr);
             SegmentData combined; std::vector<uint64_t> replaces;
             for(const auto& d:inputs) {
                 if(d.offset>=mark) merge(&combined,made.at(d.offset));

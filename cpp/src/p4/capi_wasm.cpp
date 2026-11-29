@@ -20,10 +20,63 @@
 #include <cstring>
 
 #include "flatsql/flatsql_io.h"
+#include "alloc_stage.h"
+
+#include <atomic>
+#include <cstdio>
+#include <malloc.h>
+#include <new>
+
+extern "C" uint64_t p4sql_heap_used(void);
+extern "C" uint64_t p4sql_heap_peak(void);
 
 extern "C" {
 extern size_t __default_stacksize;  // wasi-libc (musl) pthread_create default
 }
+
+// Every C++ allocation is counted (the heap gauge, heap_gauge.h). One that
+// fails aborts the instance (-fno-exceptions): first it says what it asked
+// for, the linear memory, both heaps and what the thread was doing (stack
+// #1347).
+namespace {
+std::atomic<size_t> gCppBytes{0}, gCppPeak{0};
+[[noreturn]] void allocFailed(size_t n) {
+    const auto& s = flatsql::p4::gAllocStage;
+    std::fprintf(stderr, "[flatsql] allocation of %zu bytes failed: linear memory %zu bytes; C++ heap %zu (peak %zu); SQLite heap %llu (peak %llu); stage %s; feed %s\n", n,
+                 size_t(__builtin_wasm_memory_size(0)) * 65536, gCppBytes.load(), gCppPeak.load(),
+                 (unsigned long long)p4sql_heap_used(), (unsigned long long)p4sql_heap_peak(),
+                 s.stage ? s.stage : "-", s.feed ? s.feed->c_str() : "-");
+    std::abort();
+}
+void* track(void* p) {
+    if (p) {
+        const size_t n = malloc_usable_size(p);
+        const size_t now = gCppBytes.fetch_add(n, std::memory_order_relaxed) + n;
+        size_t peak = gCppPeak.load(std::memory_order_relaxed);
+        while (now > peak && !gCppPeak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+    }
+    return p;
+}
+void untrack(void* p) {
+    if (p) gCppBytes.fetch_sub(malloc_usable_size(p), std::memory_order_relaxed);
+    std::free(p);
+}
+void* allocOrReport(size_t n) {
+    if (n == 0) n = 1;
+    void* p = track(std::malloc(n));
+    if (!p) allocFailed(n);
+    return p;
+}
+}  // namespace
+extern "C" uint64_t flatsql_cpp_heap_bytes(void) { return gCppBytes.load(std::memory_order_relaxed); }
+void* operator new(size_t n) { return allocOrReport(n); }
+void* operator new[](size_t n) { return allocOrReport(n); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept { return track(std::malloc(n ? n : 1)); }
+void* operator new[](size_t n, const std::nothrow_t&) noexcept { return track(std::malloc(n ? n : 1)); }
+void operator delete(void* p) noexcept { untrack(p); }
+void operator delete[](void* p) noexcept { untrack(p); }
+void operator delete(void* p, size_t) noexcept { untrack(p); }
+void operator delete[](void* p, size_t) noexcept { untrack(p); }
 
 namespace {
 
