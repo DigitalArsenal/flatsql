@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.12.17
+
+- A feed's DAG cache keeps its two per-record arrays (a 24-byte frame and a
+  16-byte live row per stored record) mostly in scratch files instead of in
+  linear memory. Full 65,536-element blocks are written under
+  `<root>/dagcache/` and read back on use; while a build works each array keeps
+  its eight most recently used blocks, and between builds only its append block.
+  Eviction happens only at points that hold no reference into the arrays
+  (between frames, rows, removals and units). A block that cannot be written
+  stays in memory; one that cannot be read back drops the cache, which the next
+  build replays from the stream. The files hold nothing the stream does not:
+  they are truncated when a cache starts and unlinked when it is dropped.
+- Measured on a 43 GB store (stack issue 1366): an 18.9-million-record feed's
+  cache held 757 MB of heap; spilled, the engine's heap after that feed's build
+  was 1.13 GB instead of 1.85 GB, and the feed's checkpoint appended the same
+  bytes as before.
+
 ## 3.12.16
 
 - The JavaScript API has no default row bound. `registerSchema` used to bound
