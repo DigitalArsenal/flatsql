@@ -295,6 +295,11 @@ struct Conn {
     ~Conn();
     sqlite3_stmt* get(StmtId id);             // reset and cleared; nullptr on a prepare error
     sqlite3_stmt* sql(const std::string& s);  // cached by text; reset and cleared
+    // A text no later call asks for again (it carries data, as SUPERSEDE's
+    // batch-id lists do): never cached; the caller finalizes it before it
+    // lets the connection go. Cached, such texts filled `dyn` with
+    // statements of up to megabytes each (stack #1554).
+    sqlite3_stmt* once(const std::string& s);  // nullptr on a prepare error
     int exec(const char* s);
 };
 const char* stmtSql(StmtId id);

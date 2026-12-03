@@ -569,6 +569,15 @@ sqlite3_stmt* Conn::sql(const std::string& text) {
     return s;
 }
 
+sqlite3_stmt* Conn::once(const std::string& text) {
+    sqlite3_stmt* s = nullptr;
+    if (sqlite3_prepare_v3(db, text.c_str(), int(text.size()), 0, &s, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(s);
+        return nullptr;
+    }
+    return s;
+}
+
 int Conn::exec(const char* s) { return sqlite3_exec(db, s, nullptr, nullptr, nullptr); }
 
 int64_t dbBytesOf(Conn* c, int64_t* freeBytes) {
