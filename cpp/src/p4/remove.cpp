@@ -120,12 +120,14 @@ void supersedeOp(Engine* e, Type* t, WriteTask* task) {
         if (!c) {
             status = st;
         } else {
-            sqlite3_stmt* q = c->sql(std::string("SELECT DISTINCT seq FROM r") + (indexed ? " INDEXED BY r_b" : "") +
-                                     " WHERE b IN (" + in + ")");
+            // The list is the file's every other batch id: a new text each
+            // time, run once and finalized (Conn::once).
+            sqlite3_stmt* q = c->once(std::string("SELECT DISTINCT seq FROM r") + (indexed ? " INDEXED BY r_b" : "") +
+                                      " WHERE b IN (" + in + ")");
             int r = SQLITE_ERROR;
             if (q) {
                 while ((r = sqlite3_step(q)) == SQLITE_ROW) seqs.push_back(sqlite3_column_int64(q, 0));
-                sqlite3_reset(q);
+                sqlite3_finalize(q);
             }
             writerUnpin(e, f);
             if (r != SQLITE_DONE) status = statusOfSqlite(r);
@@ -152,8 +154,9 @@ void supersedeOp(Engine* e, Type* t, WriteTask* task) {
             break;
         }
         std::vector<int64_t> seqs;
-        sqlite3_stmt* q = c->sql(std::string("SELECT seq FROM r") + (indexed ? " INDEXED BY r_b" : "") + " WHERE b IN (" + in +
-                                 ") LIMIT 32768");
+        // Run once and finalized before the writer is let go (Conn::once).
+        sqlite3_stmt* q = c->once(std::string("SELECT seq FROM r") + (indexed ? " INDEXED BY r_b" : "") + " WHERE b IN (" + in +
+                                  ") LIMIT 32768");
         int r = SQLITE_ERROR;
         size_t got = 0;
         if (q) {
@@ -161,7 +164,7 @@ void supersedeOp(Engine* e, Type* t, WriteTask* task) {
                 got++;
                 seqs.push_back(sqlite3_column_int64(q, 0));
             }
-            sqlite3_reset(q);
+            sqlite3_finalize(q);
         }
         writerUnpin(e, f);
         if (r != SQLITE_DONE) {

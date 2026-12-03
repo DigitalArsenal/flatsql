@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.12.17
+
+- SUPERSEDE no longer leaves its batch-id lists in the writer's statement
+  cache (stack issue 1554).
+  - SUPERSEDE lists every batch id in the feed's dictionary except the kept
+    one, and the dictionary keeps the ids of batches already superseded. So
+    the text was new, and longer, on every call, and the writer's cache of
+    64 texts kept the latest of them.
+  - Measured on the engine, a listed id costs about 80 bytes of prepared
+    statement. The catalog builder supersedes its attempt feeds on every
+    run. Those feeds hold one row each but 17,000 to 87,000 batch ids, so
+    each kept statement was about 1.4 to 7 MB.
+  - The builder's SQLite heap rose 170 to 330 MiB an hour until idle readers
+    began to close at 1,536 MiB, and it needed a restart every 4 to 8 hours.
+  - The two texts now run once and are finalized (`Conn::once`). The SQL and
+    the result of a supersede are unchanged.
+- New native test `t_supersede_keeps_no_one_off_statement`, added to the CI
+  list. It runs 300 rounds of a put then a supersede (count, then apply) on
+  one feed, each round superseding the previous round's single row.
+  - No writer keeps a `WHERE b IN (...)` text.
+  - Each supersede still counts and deletes exactly that one row.
+  - On 3.12.16 the test fails: the writer's cache is full (64 texts).
+- The WASM artifact changes: sha256
+  `b8140d2c92163ffa7df29e5cf278d3075d51d41e948632861ebd38ba0a926b07`,
+  3,820,100 bytes.
+
 ## 3.12.16
 
 - The JavaScript API has no default row bound. `registerSchema` used to bound
