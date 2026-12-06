@@ -1,5 +1,30 @@
 # Changelog
 
+## 3.12.18
+
+- A feed's DAG cache keeps its two per-record arrays (a 24-byte frame and a
+  16-byte live row per stored record) mostly in scratch files instead of in
+  linear memory. Full 65,536-element blocks are written under
+  `<root>/dagcache/` and read back on use; while a build works each array keeps
+  its eight most recently used blocks, and between builds only its append block.
+  Eviction happens only at points that hold no reference into the arrays
+  (between frames, rows, removals and units). A block that cannot be written
+  stays in memory; one that cannot be read back drops the cache, which the next
+  build replays from the stream. The files hold nothing the stream does not:
+  they are truncated when a cache starts and unlinked when it is dropped.
+- Measured on a 43 GB store (stack issue 1366): an 18.9-million-record feed's
+  cache held 757 MB of heap; spilled, the engine's heap after that feed's build
+  was 1.13 GB instead of 1.85 GB, and the feed's checkpoint appended the same
+  bytes as before.
+- A scratch block's file offset is computed in 64 bits. `size_t` is 32 bits
+  on wasm32, so the first version of this change wrapped past 4 GiB (frames
+  at block 2,731, about 179 million records; rows at block 4,096) and would
+  have written those blocks over block 0. Two compile-time checks hold the
+  offsets of those first blocks past 4 GiB on every target.
+- The WASM artifact changes: sha256
+  `e29fb643c9e00974d183d89c1480e654f8c436e426c29742ca1e10a7abcef8d9`,
+  3,840,417 bytes.
+
 ## 3.12.17
 
 - SUPERSEDE no longer leaves its batch-id lists in the writer's statement
