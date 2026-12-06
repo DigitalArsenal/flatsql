@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.12.20
+
+- A lane's list of dropped blocks spills to a scratch file, as its frames
+  and live rows have since 3.12.18 (stack issue 818). The DAG cache gains one
+  drop per removed record (a delete, a supersede, a quota eviction, a new
+  version of an object) and keeps it for the generation. Each drop was a
+  `std::string` CID with its unit and generation, about 88 bytes of heap. So
+  a lane heavy in removals grew the list without bound and could end the
+  engine through it.
+  - A drop is now a fixed 48-byte entry (binary CID, generation, unit) in the
+    same 65,536-entry blocks, written to
+    `<root>/dagcache/<stream>.<generation>.drops`.
+  - A build keeps the eight most recently used blocks and, between builds,
+    only the append block. `DROPS` reads the list block by block.
+  - A block that cannot be read back drops the cache (`FLATSQL_E_IO`), as
+    for frames and rows. The 64-bit offset check covers drop block 1,366,
+    the first past 4 GiB.
+- New native test `t_dag_drops_spill`, added to the CI list. It stores
+  210,000 records in one feed, deletes them all in one call, and reads the
+  feed's `DROPS`.
+  - The answer names every deleted record (210,023 drops).
+  - The drops scratch file holds 3 full blocks (9,437,184 bytes) while the
+    cache lives.
+  - On 3.12.19 the answer is the same and there is no such file.
+- `t_dag_roots` (pinned `DROPS` hash) and its prefix-collide build pass
+  unchanged.
+- The WASM artifact changes: sha256
+  `28e6ea27d41116c860d309acf9eaa07f77017c460280720d22187c1fc31f29fc`,
+  3,851,191 bytes.
+
 ## 3.12.19
 
 - `flatsql_stats` appends one entry, `kStQuotaRecords` (index 43): the
