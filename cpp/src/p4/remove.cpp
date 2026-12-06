@@ -315,6 +315,7 @@ void quotaWork(Engine* e, Type* t, Internal* in) {
         }
         in->a += recs;
         in->b += bytes;
+        e->bump(kStQuotaRecords, uint64_t(recs));  // both passes evict here (stack #1400)
     }
 }
 

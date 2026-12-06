@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.12.19
+
+- `flatsql_stats` appends one entry, `kStQuotaRecords` (index 43): the
+  records quota eviction removed. It is bumped where both passes evict
+  (`quotaWork`), so it covers the engine's own once-a-second pass after
+  `flatsql_set_quota` and explicit `QUOTA_GC` calls alike (stack issue 1400).
+  Until now neither pass counted anything (`kStQuotaFiles` is always 0), so a
+  node could not say how many records its first-in, first-out quota evicted.
+- New native test `t_quota_evictions_counted`, added to the CI list. It stores
+  4,000 records in arrival order, then a `QUOTA_GC` evicts part of the store
+  and the engine's own pass evicts more under a quota of half that bound.
+  After each, the counter equals the records no longer held, and QUOTA_GC's
+  `records_dropped`. On 3.12.18 the counter stays at 0 (1,296 and 2,954
+  records gone in the control run).
+- The WASM artifact changes: sha256
+  `1481b878abdae6b095e266d31fa5d5f751fe471f345dc579bb12a6c44dffbadc`,
+  3,840,449 bytes.
+
 ## 3.12.18
 
 - A feed's DAG cache keeps its two per-record arrays (a 24-byte frame and a
