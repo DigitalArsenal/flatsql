@@ -191,6 +191,14 @@ private:
 // whose offsets pass 4 GiB land past it, not over block 0.
 static_assert(Blocks<Frame>::offsetOf(2731)==2731ull*65536*24,"frame block offsets are 64-bit");
 static_assert(Blocks<LiveRows::Row>::offsetOf(4096)==4096ull*65536*16,"row block offsets are 64-bit");
+// A block the lane no longer links, as the cache keeps it: its binary CID
+// (always CIDv1, sha2-256: 36 bytes), the unit it went at and its generation.
+// A lane gains one per removed record and never loses one within a
+// generation, so the list spills like frames and rows (stack #818: kept as a
+// std::string per drop it cost about 88 bytes of heap a removal).
+struct Drop { uint8_t cid[36]; uint32_t generation; uint64_t unit; };
+static_assert(sizeof(Drop)==48,"a drop is 48 bytes");
+static_assert(Blocks<Drop>::offsetOf(1366)==1366ull*65536*48,"drop block offsets are 64-bit");
 struct Meta { uint64_t offset=0,previous=0; uint32_t kind=0; std::string bytes; };
 int32_t readMeta(Stream* stream,uint64_t at,uint64_t end,Meta* m) {
     if(at>end || end-at<12) return FLATSQL_E_CORRUPT;
@@ -246,7 +254,7 @@ struct DagState {
     Blocks<Frame> frames;             // offset-sorted
     std::map<uint64_t,Large> large;   // by frame offset
     LiveRows live;
-    std::vector<DagDrop> drops;
+    Blocks<Drop> drops;               // in removal order
     Raw checkpoint; bool hasCheckpoint=false;
     std::vector<Raw> segments;
     // Fixed 1,024-wide positions let an append or removal replace only its
@@ -259,8 +267,11 @@ struct DagState {
 namespace {
 // A safe point (no reference into the arrays is held): spill down to keep
 // full blocks per array (stack #1366).
-void settle(const DagState& s,size_t keep) { s.frames.trim(keep); s.live.trim(keep); }
-bool spillFailed(const DagState& s) { return s.frames.failed() || s.live.failed(); }
+void settle(const DagState& s,size_t keep) { s.frames.trim(keep); s.live.trim(keep); s.drops.trim(keep); }
+bool spillFailed(const DagState& s) { return s.frames.failed() || s.live.failed() || s.drops.failed(); }
+void dropped(DagState& s,const std::string& cid,uint64_t unit) {
+    Drop d; std::memcpy(d.cid,cid.data(),sizeof d.cid); d.generation=s.gen; d.unit=unit; s.drops.push_back(d);
+}
 }
 struct DagHistory {
     // Caches remain generation-scoped. A compaction must not erase drops
@@ -349,8 +360,8 @@ int32_t eraseRow(DagState& s,const LiveRows::Row row,uint64_t removal,Unit* remo
         Unit& home=s.units[homeIndex]; --home.liveFrames; s.dirty.insert(homeIndex);
         home.removedAt=std::max(home.removedAt,removal); home.changedAt=std::max(home.changedAt,removal);
         Digest d{}; if(!frame.large) { const int32_t rc=digests->frame(row.frame,&d); if(rc!=FLATSQL_OK) return rc; }
-        s.drops.push_back({frameCid(s,frame,d),removal,s.gen});
-        if(frame.large) for(const auto& leaf:s.large.at(frame.at).leaves) s.drops.push_back({rawCid(leaf),removal,s.gen});
+        dropped(s,frameCid(s,frame,d),removal);
+        if(frame.large) for(const auto& leaf:s.large.at(frame.at).leaves) dropped(s,rawCid(leaf),removal);
     }
     s.live.erase(row.rid); return FLATSQL_OK;
 }
@@ -360,7 +371,7 @@ int32_t apply(DagState& s,const Meta& m,UnitDigests* digests) {
     Raw self; self.at=m.offset; self.length=uint32_t(m.bytes.size()); ps::sha256(p,m.bytes.size(),self.digest.data());
     if(m.kind==FLATSQL_RANGE_FCK) {
         if(m.offset && s.firstCheckpoint==UINT64_MAX) s.firstCheckpoint=m.offset;
-        if(s.hasCheckpoint && s.checkpoint.digest!=self.digest) s.drops.push_back({rawCid(s.checkpoint.digest),m.offset,s.gen});
+        if(s.hasCheckpoint && s.checkpoint.digest!=self.digest) dropped(s,rawCid(s.checkpoint.digest),m.offset);
         const auto oldSegments=std::move(s.segments);
         s.checkpoint=self; s.hasCheckpoint=true; s.segments.clear(); const auto* ck=GetFCK(p);
         if(ck->SEGMENTS()) {
@@ -368,7 +379,7 @@ int32_t apply(DagState& s,const Meta& m,UnitDigests* digests) {
             for(size_t i=0;i<ck->SEGMENTS()->size();i++) { const auto* x=ck->SEGMENTS()->Get(flatbuffers::uoffset_t(i)); s.segments.push_back({x->OFFSET(),x->LENGTH(),digestOf(ck->SEGMENT_DIGESTS()->data()+i*32)}); }
         }
         std::set<Digest> liveSegments; for(const auto& r:s.segments) liveSegments.insert(r.digest);
-        for(const auto& r:oldSegments) if(!liveSegments.count(r.digest)) s.drops.push_back({rawCid(r.digest),m.offset,s.gen});
+        for(const auto& r:oldSegments) if(!liveSegments.count(r.digest)) dropped(s,rawCid(r.digest),m.offset);
     } else if(m.kind==FLATSQL_RANGE_FMB) {
         const auto* mb=GetFMB(p); const size_t rows=mb->ROWS()?mb->ROWS()->size():0;
         const uint32_t index=uint32_t(s.units.size()); s.units.emplace_back(); Unit& u=s.units.back();
@@ -420,7 +431,7 @@ int32_t updateTree(DagState& s,uint64_t through,UnitDigests* digests) {
         for(size_t target:u.targets) if(target<i) at=std::max(at,inactiveAt[target]);
         if(linked[i]) { u.droppedAt=0; continue; }
         inactiveAt[i]=at;
-        if(at>u.metadata.at && u.droppedAt!=at) { s.drops.push_back({rawCid(u.metadata.digest),at,s.gen}); u.droppedAt=at; }
+        if(at>u.metadata.at && u.droppedAt!=at) { dropped(s,rawCid(u.metadata.digest),at); u.droppedAt=at; }
     }
     for(size_t i=0;i<s.units.size();i++) if(s.units[i].linked!=linked[i]) { s.units[i].linked=linked[i]; s.dirty.insert(i); }
     // A rewritten unit node is a new block published by the change's
@@ -533,7 +544,7 @@ int32_t build(Feed* feed,Stream* stream,uint64_t previous,uint64_t end,DagSnapsh
         // (stack #1366); they hold nothing the stream does not.
         std::string rel=ptr->path; while(!rel.empty() && rel[0]=='/') rel.erase(0,1);
         const std::string base=root+"/dagcache/"+rel+"."+std::to_string(stream->gen);
-        ptr->frames.attach(base+".frames"); ptr->live.attach(base+".rows");
+        ptr->frames.attach(base+".frames"); ptr->live.attach(base+".rows"); ptr->drops.attach(base+".drops");
     }
     // The acknowledged prefix is immutable. Keep only the chain's offsets,
     // then read/apply one metadata frame at a time in forward order. Keeping
@@ -732,9 +743,18 @@ int32_t feedDagDrops(Feed* f,uint64_t from,std::vector<DagDrop>* out,std::string
     // The candidates first, in their order; then one pass over the cache
     // for the ones the closure holds.
     std::vector<DagDrop> candidates;
-    for(const auto& generation:f->dagHistory->generations) if(generation.first<=snapshot.generation)
-        for(const auto& d:generation.second->drops) if(d.unit>=from &&
-            (d.generation<snapshot.generation || d.unit<=snapshot.through) && seen.emplace(d.cid,d.unit,d.generation).second) candidates.push_back(d);
+    for(const auto& generation:f->dagHistory->generations) if(generation.first<=snapshot.generation) {
+        const DagState& g=*generation.second;
+        for(size_t i=0;i<g.drops.size();i++) {
+            if(!(i&0xffff)) g.drops.trim(kWorkingBlocks);  // a block boundary: no reference held
+            const Drop& d=g.drops[i];
+            if(d.unit<from || (d.generation>=snapshot.generation && d.unit>snapshot.through)) continue;
+            std::string cid(reinterpret_cast<const char*>(d.cid),sizeof d.cid);
+            if(seen.emplace(cid,d.unit,d.generation).second) candidates.push_back({std::move(cid),d.unit,d.generation});
+        }
+        g.drops.trim(0);
+        if(g.drops.failed()) return FLATSQL_E_IO;
+    }
     // A compaction replaces the old generation's still-live metadata too.
     // Those leaves are not removals within the old stream, so retire them at
     // the new generation's first (compaction-completion) checkpoint.
