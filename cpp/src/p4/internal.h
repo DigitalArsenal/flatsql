@@ -206,6 +206,8 @@ void dayText(int64_t sec, char out[11]);  // "YYYY-MM-DD"
 // indexes and the rows merged, kStUnlinked = stream generations a compaction
 // retired and unlinked, kStRebuilds also counts compactions and indexes
 // rebuilt from a stream.
+// kStQuotaRecords counts the records quota eviction removed: the engine's
+// own pass after flatsql_set_quota and explicit QUOTA_GC calls alike.
 enum Stat : int {
     kStPuts, kStPutRecords, kStNew, kStCopies, kStRetags, kStDups, kStIdentDups, kStRejects,
     kStCatSuperseded, kStSupersedeTags, kStSupersedeRecords, kStDeletes, kStGroupCommits,
@@ -213,7 +215,8 @@ enum Stat : int {
     kStWalBytes, kStRebuilds, kStUnlinked, kStQuotaFiles, kStReads, kStReadErrors, kStBusy,
     kStWriterConns, kStReaderConns, kStTwoPhase, kStHeap, kStHeapPeak, kStPendingBytes,
     kStLiveFiles, kStTypes, kStPartitions, kStQuarantined, kStSqlStatements, kStSqlBudgetTrips,
-    kStMaxInflight, kStFtsRows, kStRowCacheBytes, kStRowCachePeak, kStRowCacheBudget, kStCount
+    kStMaxInflight, kStFtsRows, kStRowCacheBytes, kStRowCachePeak, kStRowCacheBudget, kStQuotaRecords,
+    kStCount
 };
 
 // ---- config (§3.3) -------------------------------------------------------------------------
