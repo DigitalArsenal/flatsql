@@ -12,6 +12,8 @@ struct FsgPairV {
 };
 #define FLATSQL_P4_FSG 1
 constexpr uint8_t kFsgSeq=5,kFsgObjectEpoch=6,kFsgMaxKind=6;
+// An $FMB holds one 40-byte FMBRow per row.
+constexpr int64_t kFmbRowBytes=40;
 struct CheckpointLatest {
     uint32_t objectKey=0;
     int64_t epoch=INT64_MIN;
@@ -159,5 +161,12 @@ void checkpointWorkerStop(Engine*);
 // Test-only: runs on the preparation thread once its snapshot is taken.
 extern std::function<void(Feed*)> checkpointPreparedHook;
 bool checkpointDue(const Feed*,bool idle=false);
+// The bytes of ck's own frames: the segments it lists and its $FCK.
+uint64_t checkpointStateBytes(const CheckpointState&);
+// The metadata bytes a feed still needs as of its commit `previous`: the
+// genesis, ck's frames, the $FMBs after APPLIED_THROUGH and the $FMBs that
+// name a live row. Reads the immutable stream and c (whether a tombstoned rid
+// was used again); FLATSQL_E_UNSUPPORTED for a checkpoint without row orders.
+int32_t checkpointLiveMetadata(Feed*,Conn* c,Stream*,const CheckpointState& ck,uint64_t previous,uint64_t* live);
 } }
 #endif

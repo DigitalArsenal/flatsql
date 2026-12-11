@@ -527,6 +527,12 @@ struct Feed {
     std::shared_ptr<CheckpointPlan> checkpointPlan;
     bool checkpointPreparing = false;
     uint64_t checkpointRetryAt = 0;  // after a failed preparation (monoNs)
+    // compactDue (Type::mu): the unexplained bytes or removed rows at which
+    // the live metadata is measured again, and when a failed compaction may be
+    // retried (monoNs).
+    int64_t compactMeasureAt = 0;
+    size_t compactMeasureRemoved = 0;
+    uint64_t compactRetryAt = 0;
     std::shared_ptr<CheckpointState> checkpoint; // immutable checkpoint state, Type::mu
     // Current row-order views (fsg.cpp; fsgMu). Cache admission owns their
     // descriptors; these weak references cannot pin inactive feed views.
@@ -714,7 +720,7 @@ constexpr int kOpCompact = 1000;
 constexpr int kOpCarExport = 1001, kOpCarRestore = 1002;
 struct CarStats;
 struct Internal {
-    bool force = false; // explicit compaction request, independent of dead-byte heuristic
+    bool force = false; // COMPACT: do it now, waiting out a checkpoint being prepared
     std::atomic<bool> done{false};
     int32_t status = FLATSQL_OK;
     std::string err;
@@ -1283,8 +1289,11 @@ void rebuildWork(P4Engine* e, Type* t, Internal* in);  // in->what: 1, 2, 8
 void compactWork(P4Engine* e, Type* t, Internal* in);
 // Offline conversion of a private format-4 copy; never used by normal opens.
 int32_t convertFormat4Type(Type* t, std::string* err);
-// Whether a feed's stream is worth compacting (its dead share). Type::mu held.
-bool compactDue(const Feed* f);
+// Whether maintenance should compact f. Takes Type::mu and may read the stream.
+bool compactDue(Feed* f);
+// How long a feed whose compaction or measurement failed is left alone: a
+// failed rewrite (a full disk) must not start over on every tick.
+constexpr uint64_t kCompactRetryNs = 600ull * 1000 * 1000 * 1000;
 // A missing or damaged index made again from the feed's stream (at open,
 // after every other feed of the type is open: fresh seqs). *indexed: records.
 int32_t recountFeed(Feed*, Conn*, Stream*, int64_t, Counters*, std::map<InstId,InstCount>*, std::map<uint32_t,TokCount>*);

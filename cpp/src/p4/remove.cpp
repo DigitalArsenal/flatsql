@@ -762,6 +762,7 @@ void rebuildWork(Engine* e, Type* t, Internal* in) {
 
 // ---- COMPACT -----------------------------------------------------------------------------------------
 namespace {
+constexpr int64_t kCompactMinDead = int64_t(1) << 20;
 bool compactEligible(const Feed* f) { return f && f->created && !f->quarantined; }
 
 // Keep crash scheduling outside the rewrite itself. Native crash-loop runs
@@ -781,23 +782,66 @@ void compactWriteEvent(const Feed* f, bool beginning) {
 }
 }  // namespace
 
-// A stream is compacted once more than half of it is dead (frames no live row
-// names) and the dead part is at least 1 MiB.
-bool compactDue(const Feed* f) {
-    const int64_t recordBytes = f->mark - f->metadataBytes;
-    const int64_t dead = recordBytes - f->k.fbytes;
-    return compactEligible(f) && recordBytes > 0 && dead >= (int64_t(1) << 20) && dead * 2 > recordBytes;
+// A stream is compacted once more than half of its record frames, or more
+// than half of the whole stream, is dead, and the dead part is at least 1 MiB.
+// Dead metadata is what no live row and no open needs: replaced segments,
+// older checkpoints, and the $FMBs of removed rows. Live metadata can outweigh
+// small records (a one-row $FMB is larger than a PNM), and a compaction keeps
+// it, so it never counts as dead: a fresh generation holds nothing dead.
+//
+// What is live takes a read of the row orders and their $FMB sizes, so it is
+// measured only when a floor of it (no stream read) leaves enough unexplained
+// bytes, and again only after those have grown, or rows have been removed, by
+// a sixteenth.
+bool compactDue(Feed* f) {
+    Type* t = f->type;
+    int64_t mark, unexplained, rows;
+    uint64_t previous;
+    std::shared_ptr<const CheckpointState> ck;
+    int64_t recordBytes;
+    auto overHalf = [](int64_t dead, int64_t of) { return dead >= kCompactMinDead && dead * 2 > of; };
+    {
+        std::lock_guard<std::mutex> g(t->mu);
+        if (!compactEligible(f) || f->checkpointPreparing || monoNs() < f->compactRetryAt) return false;
+        mark = f->mark;
+        recordBytes = f->k.fbytes;
+        previous = f->lastCommit;
+        ck = f->checkpoint;
+        if (overHalf(mark - f->metadataBytes - recordBytes, mark - f->metadataBytes)) return true;
+        if (!ck) return false;
+        unexplained = mark - recordBytes - int64_t(checkpointStateBytes(*ck)) - f->k.rows * kFmbRowBytes;
+        if (!overHalf(unexplained, mark) || (unexplained < f->compactMeasureAt && ck->tombstones.size() < f->compactMeasureRemoved)) return false;
+        rows = f->k.rows;
+    }
+    int32_t st = FLATSQL_OK;
+    uint64_t metadata = 0;
+    const std::shared_ptr<Stream> stream = streamCur(f, &st);
+    if (stream) {
+        int rc = SQLITE_OK;
+        Conn* c = t->e->rpool.acquire(f->path, OpenKind::Reader, &rc, nullptr);
+        st = c ? checkpointLiveMetadata(f, c, stream.get(), *ck, previous, &metadata) : statusOfSqlite(rc);
+        if (c) t->e->rpool.release(c);
+    }
+    if (st == FLATSQL_OK && overHalf(mark - recordBytes - int64_t(metadata), mark)) return true;
+    std::lock_guard<std::mutex> g(t->mu);
+    if (st == FLATSQL_OK) {
+        f->compactMeasureAt = unexplained + std::max(kCompactMinDead / 4, mark / 16);
+        f->compactMeasureRemoved = ck->tombstones.size() + size_t(std::max<int64_t>(1, rows / 16));
+    } else f->compactRetryAt = monoNs() + kCompactRetryNs;
+    return false;
 }
 
 void compactWork(Engine* e, Type* t, Internal* in) {
     Feed* f;
-    bool due;
     {
         std::lock_guard<std::mutex> g(t->mu);
         f = t->feedById(in->what);
-        due = compactEligible(f) && (in->force || compactDue(f));
+        if (!compactEligible(f)) return;
+        // A prepared checkpoint's first build of the old generation's DAG
+        // replays all its metadata, dead or not, and the rewrite would wait
+        // for it with the type's writes held. Maintenance asks again.
+        if (!in->force && f->checkpointPreparing) return;
     }
-    if (!due) return;
     {
         // The first rewrite publishes replacement ranges. Until the node
         // releases those old ranges, another rewrite would move them again
@@ -1049,6 +1093,8 @@ void compactWork(Engine* e, Type* t, Internal* in) {
         f->checkpoint = std::make_shared<CheckpointState>(std::move(state));
         f->pendingCheckpoint.reset();
         f->checkpointRows = 0;
+        f->compactMeasureAt = 0;
+        f->compactMeasureRemoved = 0;
         f->streamObjects = std::move(compactObjects);
         f->streamMoves.clear();
         f->streamTokens = std::move(compactTokens);
