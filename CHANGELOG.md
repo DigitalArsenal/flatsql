@@ -1,5 +1,47 @@
 # Changelog
 
+## 3.12.21
+
+- A segment too large to merge no longer stops the merging of its level
+  (stack issue 2034). A level's row-order segments merged oldest four first or
+  not at all, so once the oldest was above the bound on a merge (1/8 of the
+  live rows) the rest piled up for good. Every idle checkpoint then added
+  segments and listed all of them again: two production feeds of 3.2 GB of
+  records grew to 31 and 34 GB.
+  - A checkpoint now merges the first four neighbors in seq order that fit
+    the bound, then the next four, on either side of a segment it skips. No
+    merge reaches across one (FORMAT.md section 6).
+  - One checkpoint makes at most 256 such merges of 262,144 pairs per kind,
+    so a backlog drains over several checkpoints.
+- Dead metadata counts towards a compaction: replaced segments, older
+  checkpoints and the `$FMB`s of removed rows. Until now only record frames
+  counted, so a feed whose growth was all metadata was never compacted.
+  - A feed is now also due when more than half of its whole stream, and at
+    least 1 MiB, is dead. The rule for record frames is unchanged.
+  - Live metadata is measured and never counts. It can outweigh small
+    records and a compaction keeps it, so counting it would compact such a
+    feed again and again.
+- A compaction that fails (a full disk) is tried again after ten minutes, not
+  on every maintenance tick, and it is logged.
+- Compaction waits for a checkpoint that is being prepared, instead of holding
+  the type's writes until that checkpoint has read the old generation.
+- A feed's DAG cache of a generation that was unlinked is dropped with it.
+- **On upgrade,** a feed that is mostly dead metadata is compacted soon after
+  it opens. The type's writes wait for the whole rewrite, and the old file stays
+  until 30 seconds after it: the disk needs room for a second copy of the live
+  data.
+- The store format is unchanged (5). 3.12.20 opens, reads and appends to a
+  store this version wrote, merged and compacted.
+- New native test `t_checkpoint_backlog`, added to the CI list. A feed gets
+  one segment above the bound, then one record per idle checkpoint.
+  - At most 4 segments of level 0 and 66 listed in all. On 3.12.20: 401 and
+    834 after 400 checkpoints, and no end to it.
+  - The engine compacts the stream from 4.0 to 1.9 MB by itself, once. On
+    3.12.20 it reached 2.9 GB for 1.7 MB of records, not compacted.
+- The WASM artifact changes: sha256
+  `c23b67977eebb7a1cc50c37b0bfd2b6c7268e377c050b0391724b629a6cd0ab4`,
+  3,874,729 bytes.
+
 ## 3.12.20
 
 - A lane's list of dropped blocks spills to a scratch file, as its frames

@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 #include "flatsql/record_search.h"
+#include "dag.h"
 #include "internal.h"
 
 namespace flatsql {
@@ -1072,16 +1073,12 @@ void slowLoop(Engine* e) {
         for (Type* t : typesWithFiles(e)) ftsTick(e, t);
         // Streams: a generation a compaction replaced goes once its grace is
         // over (unlinked when the last reader holding it lets go), and a
-        // stream more than half dead is compacted on its type's writer.
+        // stream more than half dead (compactDue) is compacted on its type's writer.
         for (Type* t : typesWithFiles(e)) {
-            std::vector<uint32_t> due;
             std::vector<Feed*> fs;
             {
                 std::lock_guard<std::mutex> g(t->mu);
-                for (auto& f : t->feeds) {
-                    fs.push_back(f.get());
-                    if (compactDue(f.get())) due.push_back(f->fid);
-                }
+                for (auto& f : t->feeds) fs.push_back(f.get());
             }
             for (Feed* f : fs) {
                 std::vector<std::shared_ptr<Stream>> gone;
@@ -1110,12 +1107,18 @@ void slowLoop(Engine* e) {
                         if(it->stream==stream) it=f->olderRetired.erase(it); else ++it;
                     }
                 }
+                if(!gone.empty()) feedDagPrune(f,f->gen);
             }
-            for (uint32_t fid : due) {
+            for (Feed* f : fs) {
                 if (e->stopping.load()) break;
+                if (!compactDue(f)) continue;
                 Internal in;
-                in.what = fid;
-                runOnWriter(e, t, kOpCompact, &in);
+                in.what = f->fid;
+                if (runOnWriter(e, t, kOpCompact, &in) == FLATSQL_OK) continue;
+                std::fprintf(stderr, "[flatsql] compaction of %s failed (%d), next try in ten minutes: %s\n", f->path.c_str(),
+                             int(in.status), in.err.c_str());
+                std::lock_guard<std::mutex> g(t->mu);
+                f->compactRetryAt = monoNs() + kCompactRetryNs;
             }
         }
         const uint64_t q = e->quota.load();

@@ -344,6 +344,66 @@ int32_t dropDead(Conn* c,const std::set<uint64_t>& tombstones,std::vector<FsgPai
     }
     pairs->resize(w); return FLATSQL_OK;
 }
+// This plan's own segments by offset, merged from memory.
+using MadeSegments=std::map<uint64_t,SegmentData>;
+// Merges the four inputs into one segment a level up (FORMAT.md section 6),
+// the later input winning. filter, when set, edits the merged data first.
+int32_t mergeFour(Feed* f,Stream* stream,const CheckpointSegment* inputs,const Counters& counters,uint64_t* cursor,
+                  MadeSegments* made,CheckpointPlan* plan,CheckpointSegment* desc,const std::function<int32_t(SegmentData*)>& filter={}) {
+    AllocStageScope st("checkpoint segment merge",nullptr);
+    SegmentData combined; std::vector<uint64_t> replaces;
+    for(size_t i=0;i<4;i++) {
+        const auto& d=inputs[i]; auto own=made->find(d.offset);
+        if(own!=made->end()) { merge(&combined,own->second); made->erase(own); }
+        else { SegmentData part; const int32_t rc=readSegment(f,stream,d,&part); if(rc!=FLATSQL_OK) return rc; merge(&combined,part); }
+        replaces.push_back(d.offset);
+    }
+    if(filter) { const int32_t rc=filter(&combined); if(rc!=FLATSQL_OK) return rc; }
+    encodeSegment(f,inputs[0].kind,uint8_t(inputs[0].level+1),combined,replaces,plan->state.appliedThrough,counters,cursor,plan,desc);
+    (*made)[desc->offset]=std::move(combined);
+    return FLATSQL_OK;
+}
+// The row-order merges of one checkpoint and kind. Inputs are four segments
+// of one level next to each other in seq order among ALL live segments of
+// the kind, whose output stays within 1/8 of the live rows (at least 4,096):
+// the first such run in seq order merges, then the next. A segment too large
+// to merge stays where it is, and no merge reaches across it, so seq ranges
+// stay as narrow as their rows and retention still drops whole segments.
+// One checkpoint makes at most kRowOrderMerges merges of kRowOrderMergeEntries
+// pairs (its first merge always runs); later checkpoints drain the rest.
+constexpr int kRowOrderMerges=256;
+constexpr uint64_t kRowOrderMergeEntries=262144;
+int32_t mergeRowOrders(Feed* f,Conn* c,Stream* stream,uint8_t kind,const Counters& counters,uint64_t* cursor,MadeSegments* made,CheckpointPlan* plan) {
+    CheckpointState& out=plan->state;
+    const uint64_t mergeCap=std::min<uint64_t>(2097152,std::max<uint64_t>(4096,uint64_t(std::max<int64_t>(counters.rows,0))/8));
+    // Offsets do not give seq order: a merged or rewritten segment is
+    // appended behind segments that hold later rows.
+    std::vector<CheckpointSegment> order; for(const auto& d:out.segments) if(d.kind==kind) order.push_back(d);
+    std::sort(order.begin(),order.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return std::tie(a.minSeq,a.maxSeq,a.offset)<std::tie(b.minSeq,b.maxSeq,b.offset);});
+    int merges=0; uint64_t entries=0;
+    for(size_t at=0;at+4<=order.size();) {
+        uint64_t n=0; bool run=order[at].level<63;
+        for(size_t i=at;i<at+4;i++) { n+=order[i].entries; run=run && order[i].level==order[at].level; }
+        if(!run || n>mergeCap) { at++; continue; }
+        if(merges==kRowOrderMerges || (merges && entries+n>kRowOrderMergeEntries)) break;
+        merges++; entries+=n;
+        // One sorted run without the pairs of removed rows (readers check
+        // each candidate's row for the rest).
+        CheckpointSegment desc;
+        const int32_t rc=mergeFour(f,stream,&order[at],counters,cursor,made,plan,&desc,[&](SegmentData* data) {
+            const int32_t st=dropDead(c,out.tombstones,&data->pairs); if(st!=FLATSQL_OK) return st;
+            std::sort(data->pairs.begin(),data->pairs.end()); return int32_t(FLATSQL_OK);
+        });
+        if(rc!=FLATSQL_OK) return rc;
+        for(size_t i=at;i<at+4;i++) out.deadPairs.erase(order[i].offset);
+        order[at]=desc; order.erase(order.begin()+at+1,order.begin()+at+4);
+        at-=std::min<size_t>(at,3); // runs that end in the new segment
+    }
+    if(!merges) return FLATSQL_OK;
+    out.segments.erase(std::remove_if(out.segments.begin(),out.segments.end(),[&](const CheckpointSegment& d){return d.kind==kind;}),out.segments.end());
+    out.segments.insert(out.segments.end(),order.begin(),order.end());
+    return FLATSQL_OK;
+}
 } // namespace
 
 namespace {
@@ -556,7 +616,7 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
         if(rc!=FLATSQL_OK) { if(err) *err="checkpoint row orders "+f->path; return rc; }
     }
     // This plan's own segments (offsets >= mark) are merged from memory.
-    uint64_t cursor=mark; std::map<uint64_t,SegmentData> made;
+    uint64_t cursor=mark; MadeSegments made;
     // Retention: each removal counts against the row-order segments whose
     // seq range holds it. A segment a quarter dead is rewritten without its
     // dead pairs (one input, same level), or dropped when none stay; so
@@ -577,8 +637,6 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
             made[desc.offset]=std::move(part); out.segments.push_back(desc);
         }
     }
-    // A row-order merge's output stays at most 1/8 of the live rows.
-    const uint64_t mergeCap=std::min<uint64_t>(2097152,std::max<uint64_t>(4096,uint64_t(std::max<int64_t>(counters.rows,0))/8));
     for(uint8_t kind=0;kind<=kFsgMaxKind;kind++) if(deltas[kind].size(kind)) {
         // Recovery accepts frames up to 128 MiB. A fresh whole-feed row
         // order can exceed that bound; write independently sorted runs.
@@ -598,30 +656,18 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
         }
         CheckpointSegment desc; encodeSegment(f,kind,0,deltas[kind],{},out.appliedThrough,counters,&cursor,plan,&desc);
         made[desc.offset]=std::move(deltas[kind]); out.segments.push_back(desc);
+        if(kind>=kFsgSeq) {
+            rc=mergeRowOrders(f,c,stream,kind,counters,&cursor,&made,plan); if(rc!=FLATSQL_OK) return rc;
+            continue;
+        }
         for(uint8_t level=0;level<63;level++) {
             std::vector<CheckpointSegment> inputs; for(const auto& d:out.segments) if(d.kind==kind && d.level==level) inputs.push_back(d);
             if(inputs.size()<4) break;
             std::sort(inputs.begin(),inputs.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return a.offset<b.offset;}); inputs.resize(4);
-            if(kind>=kFsgSeq) { uint64_t n=0; for(const auto& d:inputs) n+=d.entries; if(n>mergeCap) break; }
-            AllocStageScope st("checkpoint segment merge",nullptr);
-            SegmentData combined; std::vector<uint64_t> replaces;
-            for(const auto& d:inputs) {
-                if(d.offset>=mark) merge(&combined,made.at(d.offset));
-                else { SegmentData part; rc=readSegment(f,stream,d,&part); if(rc!=FLATSQL_OK) return rc; merge(&combined,part); }
-                replaces.push_back(d.offset);
-            }
             // LATEST deltas already include zero-rid deletion markers. Applying
             // the tombstone union again would erase a later reuse of ROW_J.
-            // Row orders: one sorted run without the pairs of removed rows
-            // (readers check each candidate's row for the rest).
-            if(kind>=kFsgSeq) {
-                rc=dropDead(c,out.tombstones,&combined.pairs); if(rc!=FLATSQL_OK) return rc;
-                std::sort(combined.pairs.begin(),combined.pairs.end());
-                for(uint64_t r:replaces) out.deadPairs.erase(r);
-            }
-            encodeSegment(f,kind,uint8_t(level+1),combined,replaces,out.appliedThrough,counters,&cursor,plan,&desc);
-            made[desc.offset]=std::move(combined);
-            out.segments.erase(std::remove_if(out.segments.begin(),out.segments.end(),[&](const CheckpointSegment& d){return std::find(replaces.begin(),replaces.end(),d.offset)!=replaces.end();}),out.segments.end()); out.segments.push_back(desc);
+            rc=mergeFour(f,stream,inputs.data(),counters,&cursor,&made,plan,&desc); if(rc!=FLATSQL_OK) return rc;
+            out.segments.erase(std::remove_if(out.segments.begin(),out.segments.end(),[&](const CheckpointSegment& d){return std::any_of(inputs.begin(),inputs.end(),[&](const CheckpointSegment& x){return x.offset==d.offset;});}),out.segments.end()); out.segments.push_back(desc);
         }
     }
     std::sort(out.segments.begin(),out.segments.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return a.offset<b.offset;});
@@ -743,6 +789,53 @@ int32_t checkpointAppend(Feed* f,Conn* c,Stream* stream,const Counters& counters
     final.at=uint64_t(*end); final.previous=*previous; final.previousRoot=previousRoot;
     final.state=std::move(*state); final.state.segmentBytes=0;
     return checkpointInstall(f,stream,final,end,previous,state);
+}
+
+static_assert(sizeof(::FMBRow)==size_t(kFmbRowBytes),"FMBRow");
+uint64_t checkpointStateBytes(const CheckpointState& ck) { return ck.segmentBytes+(ck.end-ck.offset); }
+
+int32_t checkpointLiveMetadata(Feed* f,Conn* c,Stream* stream,const CheckpointState& ck,uint64_t previous,uint64_t* live) {
+    if(ck.counters.rows>0 && !checkpointHasRowOrders(ck,kFsgSeq)) return FLATSQL_E_UNSUPPORTED;
+    auto frameBytes=[&](uint64_t at,uint64_t* bytes) -> int32_t {
+        std::string prefix; const int32_t rc=streamReadRange(stream,int64_t(at),4,&prefix); if(rc!=FLATSQL_OK) return rc;
+        *bytes+=4+uint64_t(ld32(reinterpret_cast<const uint8_t*>(prefix.data()))); return FLATSQL_OK;
+    };
+    uint64_t total=checkpointStateBytes(ck);
+    int32_t rc=frameBytes(0,&total); if(rc!=FLATSQL_OK) return rc; // the genesis $FCK
+    // Every $FMB the checkpoint does not cover: open still folds it.
+    const uint64_t covered=ck.current?ck.end:ck.appliedThrough;
+    for(uint64_t at=previous;at && at>=covered;) {
+        std::vector<uint64_t> storage; uint32_t n=0; rc=frame(stream,at,&storage,&n); if(rc!=FLATSQL_OK) return rc;
+        const auto* p=reinterpret_cast<const uint8_t*>(storage.data()); flatbuffers::Verifier v(p,n,frameVerifierOptions(n)); uint64_t prev;
+        if(flatbuffers::BufferHasIdentifier(p,"$FMB")) { if(!VerifyFMBBuffer(v)) return FLATSQL_E_CORRUPT; prev=GetFMB(p)->PREVIOUS(); total+=4+uint64_t(n); }
+        else if(flatbuffers::BufferHasIdentifier(p,"$FSG")) { if(!VerifyFSGBuffer(v)) return FLATSQL_E_CORRUPT; prev=GetFSG(p)->PREVIOUS(); }
+        else if(flatbuffers::BufferHasIdentifier(p,"$FCK")) { if(!VerifyFCKBuffer(v)) return FLATSQL_E_CORRUPT; prev=GetFCK(p)->PREVIOUS(); }
+        else return FLATSQL_E_CORRUPT;
+        if(prev>=at) return FLATSQL_E_CORRUPT; at=prev;
+    }
+    // The covered $FMBs that live rows name, each once: ROWS_BY_SEQ holds
+    // every covered row's ROW_REF. One segment's refs are in memory at a time;
+    // an $FMB two segments share counts twice, which only delays a compaction.
+    constexpr size_t chunk=2048;
+    for(const auto& d:ck.segments) if(d.kind==kFsgSeq) {
+        std::shared_ptr<const FsgVerified> ver; rc=checkpointVerifyPairs(f,stream,d,&ver); if(rc!=FLATSQL_OK) return rc;
+        if(heapShort(d.entries*sizeof(uint64_t))) return FLATSQL_E_BUDGET;
+        std::vector<uint64_t> commits;
+        for(uint64_t first=0;first<ver->n;first+=chunk) {
+            if(f->type->e->stopping.load()) return FLATSQL_E_STOPPED;
+            std::vector<FsgPairV> pairs(size_t(std::min<uint64_t>(chunk,ver->n-first))); std::string bytes;
+            rc=streamReadRange(stream,int64_t(ver->base+first*sizeof(FsgPairV)),pairs.size()*sizeof(FsgPairV),&bytes); if(rc!=FLATSQL_OK) return rc;
+            std::memcpy(pairs.data(),bytes.data(),bytes.size());
+            rc=dropDead(c,ck.tombstones,&pairs); if(rc!=FLATSQL_OK) return rc;
+            for(const auto& x:pairs) if(commits.empty() || commits.back()!=x.ref>>16) commits.push_back(x.ref>>16);
+        }
+        std::sort(commits.begin(),commits.end()); commits.erase(std::unique(commits.begin(),commits.end()),commits.end());
+        for(uint64_t at:commits) {
+            if(f->type->e->stopping.load()) return FLATSQL_E_STOPPED;
+            if(at<ck.appliedThrough) { rc=frameBytes(at,&total); if(rc!=FLATSQL_OK) return rc; }
+        }
+    }
+    *live=total; return FLATSQL_OK;
 }
 
 bool checkpointDue(const Feed* f,bool idle) {

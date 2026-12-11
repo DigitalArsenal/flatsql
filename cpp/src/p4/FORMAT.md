@@ -544,9 +544,16 @@ Basis: FlatSQL 3.10.0's replay gate (`REPLAY_CHECKPOINT_PREPARE`, native):
 - When a kind has 4 segments at a level, they merge into one at the next level
   (newest wins; tombstones drop the rows they name).
 - `REPLACES` names the inputs, which become dead frames.
-- Row-order segments merge only with neighbors in seq order (the four oldest
-  of a level), and a merge's output stays at most 1/8 of the feed's live rows
-  (at least 4,096). A merge leaves out the pairs of removed rows.
+- Row-order segments merge only with neighbors in seq order, and a merge's
+  output stays at most 1/8 of the feed's live rows (at least 4,096). The
+  inputs are four segments of one level that are consecutive in seq order among
+  all live segments of the kind. The first such run within the bound merges,
+  then the next. A segment too large to merge stays where it is, anywhere in
+  the order, and the segments on each side of it merge among themselves: no
+  merge reaches across it, so an output's seq range covers only its inputs'.
+  A merge leaves out the pairs of removed rows.
+- One checkpoint makes at most 256 row-order merges of 262,144 pairs per kind
+  (the first always runs). Later checkpoints go on with the rest.
 - Retention: each removal counts against the row-order segments whose seq
   range holds it (in memory; the count starts again after a restart). A
   segment a quarter dead is rewritten without its dead pairs (`REPLACES` one
@@ -732,8 +739,12 @@ safe even when a crash persisted later pages before earlier ones.
 The stream is append-only, so no byte under a live filestore entry is ever
 changed. Retention by arrival drops whole FSG segments (§6).
 
-**Compaction** (a stream more than half dead, at least 1 MiB dead; unchanged
-trigger):
+**Compaction** runs when at least 1 MiB is dead and that is more than half of
+the record frames, or of the whole stream. Dead metadata counts towards the
+second: segments a merge replaced, older `$FCK`s, and `$FMB`s that name no live
+row. Live metadata never counts, because a compaction keeps it and it can
+outweigh small records. A fresh generation therefore holds nothing dead and is
+not due again. A compaction that fails is tried again after ten minutes.
 1. Write generation `g+1`: the genesis `$FCK`, then the live record frames in
    stream order in chunks of at most 65,536 rows, each chunk followed by its
    consolidated `$FMB` (rows `COMPACTED`, new offsets), then fresh segments and

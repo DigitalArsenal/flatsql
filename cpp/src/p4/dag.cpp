@@ -677,13 +677,17 @@ int32_t feedDagSnapshot(Feed* f,DagSnapshot* out,std::string* err,uint64_t from,
         rc=build(f,stream.get(),previous,end,out,err,closure,from); if(rc!=FLATSQL_OK) return rc;
     }
     out->stream=std::move(stream);
+    feedDagPrune(f,out->generation);
+    return FLATSQL_OK;
+}
+void feedDagPrune(Feed* f,uint32_t keep) {
     // Released generations whose files have left the retained set no longer
     // need an in-memory replay cache. Never nest the stream and DAG locks.
-    std::set<uint32_t> retained;
+    std::set<uint32_t> retained{keep};
     { std::lock_guard<std::mutex> lock(f->smu); retained.insert(f->gen); if(f->retired) retained.insert(f->retired->gen); for(const auto& old:f->olderRetired) retained.insert(old.stream->gen); }
-    retained.insert(out->generation);
-    { std::lock_guard<std::mutex> lock(f->dagMu); for(auto it=f->dagHistory->generations.begin();it!=f->dagHistory->generations.end();) { if(!retained.count(it->first)) it=f->dagHistory->generations.erase(it); else ++it; } }
-    return FLATSQL_OK;
+    std::unique_lock<std::mutex> lock(f->dagMu,std::try_to_lock);
+    if(!lock.owns_lock() || !f->dagHistory) return;
+    for(auto it=f->dagHistory->generations.begin();it!=f->dagHistory->generations.end();) { if(!retained.count(it->first)) it=f->dagHistory->generations.erase(it); else ++it; }
 }
 namespace {
 struct DigestHash { size_t operator()(const Digest& d) const { size_t h; std::memcpy(&h,d.data(),sizeof h); return h; } };
