@@ -347,6 +347,14 @@ bool ioExists(const std::string& path) {
     return flatsql_io_open(path.data(), int32_t(path.size()), FLATSQL_IO_PROBE) >= 0;
 }
 
+// Some hosts map every failed access probe to NOENT. Use a non-creating
+// open here so an ambiguous failure cannot opt a file out of maintenance.
+bool ioConfirmedMissing(const std::string& path) {
+    const int32_t h = flatsql_io_open(path.data(), int32_t(path.size()), FLATSQL_IO_READ);
+    if (h >= 0) flatsql_io_close(h);
+    return h == FLATSQL_IO_ERR_NOENT;
+}
+
 int32_t ioReadAll(const std::string& path, std::vector<uint8_t>* out) {
     out->clear();
     const int32_t h = flatsql_io_open(path.data(), int32_t(path.size()), FLATSQL_IO_READ);

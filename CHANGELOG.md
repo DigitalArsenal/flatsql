@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.12.22
+
+- Idle maintenance leaves the full-text cache unopened for an unused type
+  with an empty registry of feeds and no cache to recover (stack issue 2420).
+  Its type registration remains durable and an empty search is ready.
+  The first write makes the type eligible for indexing. Explicit catch-up,
+  rebuild and recovery still open the index. The store format is unchanged.
+
 ## 3.12.21
 
 - A segment too large to merge no longer stops the merging of its level
