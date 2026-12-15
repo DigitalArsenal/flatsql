@@ -1,13 +1,13 @@
 {
   "algorithm": "sha384",
-  "hash": "+gzlTonw64fTs+2nu25cuMA23A2Gj3+4Ddb9CnzlFQjcpaSnDF4vrLWyd56C3YOn",
-  "sri": "sha384-+gzlTonw64fTs+2nu25cuMA23A2Gj3+4Ddb9CnzlFQjcpaSnDF4vrLWyd56C3YOn",
-  "size": 3874729,
+  "hash": "ejAzs4+D3oGZ12ClAcr0ugVOHiI9fWydHXJEWaPqYc8GCIgaoDWQYhsyH2SxS4Kz",
+  "sri": "sha384-ejAzs4+D3oGZ12ClAcr0ugVOHiI9fWydHXJEWaPqYc8GCIgaoDWQYhsyH2SxS4Kz",
+  "size": 3875453,
   "files": {
     "flatsql.wasm": {
-      "sha256": "c23b67977eebb7a1cc50c37b0bfd2b6c7268e377c050b0391724b629a6cd0ab4",
-      "sri": "sha384-+gzlTonw64fTs+2nu25cuMA23A2Gj3+4Ddb9CnzlFQjcpaSnDF4vrLWyd56C3YOn",
-      "size": 3874729
+      "sha256": "99c1afa759e056652b939e0cccb42ca335b30312065eb1dde3f482327f6c532e",
+      "sri": "sha384-ejAzs4+D3oGZ12ClAcr0ugVOHiI9fWydHXJEWaPqYc8GCIgaoDWQYhsyH2SxS4Kz",
+      "size": 3875453
     }
   }
 }

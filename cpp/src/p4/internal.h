@@ -262,6 +262,7 @@ void decodeMarkers(const uint8_t* store, size_t storeLen, const uint8_t* mig, si
 
 // ---- host file helpers (flatsql_io) -------------------------------------------------------
 bool ioExists(const std::string& path);
+bool ioConfirmedMissing(const std::string& path);  // an error cannot prove absence
 int32_t ioReadAll(const std::string& path, std::vector<uint8_t>* out);  // FLATSQL_E_IO when absent
 int32_t ioWriteNew(const std::string& path, const uint8_t* p, size_t n);  // CREATE|TRUNC|CREATE_PARENTS, write, sync
 int32_t ioAppend(const std::string& path, const uint8_t* p, size_t n);    // append, sync
@@ -637,6 +638,9 @@ struct Type {
 
     std::atomic<int64_t> idxBytes{0}, ftsBytes{0};  // T/ files, set by the maintenance thread
     std::mutex ftsMu;
+    // Protected by ftsMu. A first open, even one that fails, ends deferral.
+    enum class FtsStart { Unchecked, Deferred, Required };
+    FtsStart ftsStart = FtsStart::Unchecked;
     struct Conn* fts = nullptr;
     std::atomic<int64_t> ftsThrough{0};
     // Odd during a reset; even generations identify one continuous index.

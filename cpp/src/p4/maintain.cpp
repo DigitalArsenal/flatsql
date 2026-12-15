@@ -507,6 +507,7 @@ int32_t resetFts(Type* t, int64_t through = 0);
 // The caller holds ftsMu for connection and progress changes.
 int32_t openFts(Engine* e, Type* t) {
     if (!t->fts) {
+        t->ftsStart = Type::FtsStart::Required;
         Conn* c = nullptr;
         if (openConn(t->pFts, OpenKind::Index, 4096, 4096, &c, nullptr) != SQLITE_OK) return FLATSQL_E_IO;
         if (c->exec("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(t, content='', contentless_delete=1);"
@@ -650,10 +651,35 @@ int32_t rebuildOp(Engine* e, Type* only, uint32_t what, std::vector<std::array<i
 
 // ---- FTS (background; never on the ingest path) -------------------------------------------------------
 namespace {
-int32_t ftsPage(Engine* e, Type* t, bool* complete) {
+// Called only by idle maintenance, under ftsMu. A new feed cannot be
+// missed permanently: the next tick rechecks the registry. Search still
+// tests the actual extraction cursor against the requested snapshot.
+bool canDeferFts(Type* t) {
+    using Start = Type::FtsStart;
+    if (t->ftsStart == Start::Required) return false;
+    {
+        std::lock_guard<std::mutex> g(t->mu);
+        if (t->nextSeq != 1 || !t->feeds.empty() || !t->toks.empty() || !t->inflight.empty())
+            return false;
+    }
+    // Never defer recovery. Probe at most once and outside the registry lock.
+    if (t->ftsStart == Start::Unchecked) {
+        const bool unused = ioConfirmedMissing(t->pFts) && ioConfirmedMissing(t->pFts + "-wal") &&
+                            ioConfirmedMissing(t->pFts + "-journal");
+        t->ftsStart = unused ? Start::Deferred : Start::Required;
+    }
+    return t->ftsStart == Start::Deferred;
+}
+
+enum class FtsWork { Idle, CatchUp };
+int32_t ftsPage(Engine* e, Type* t, FtsWork work, bool* complete) {
     std::shared_ptr<const Spec> sp = t->spec();
     if (!sp->fullText || !t->hasFiles.load(std::memory_order_acquire)) { *complete = true; return FLATSQL_OK; }
     std::lock_guard<std::mutex> g(t->ftsMu);
+    if (work == FtsWork::Idle && t->vis.load(std::memory_order_acquire) == 0 && canDeferFts(t)) {
+        *complete = true;
+        return FLATSQL_OK;
+    }
     const int32_t opened = openFts(e, t);
     if (opened != FLATSQL_OK) return opened;
     // Seqs whose row set left a feed file since the last pass: their
@@ -826,7 +852,7 @@ int32_t ftsPage(Engine* e, Type* t, bool* complete) {
 int32_t ftsCatchUp(Engine* e, Type* t, bool all) {
     for (;;) {
         bool complete = false;
-        const int32_t rc = ftsPage(e, t, &complete);
+        const int32_t rc = ftsPage(e, t, FtsWork::CatchUp, &complete);
         if (rc != FLATSQL_OK || complete || !all) return rc;
         // Each page owns ftsMu independently, including its commit.
         if (e->stopping.load()) return FLATSQL_E_STOPPED;
@@ -845,7 +871,7 @@ void ftsTick(Engine* e, Type* t) {
             if (e->slowStop) return;
         }
         bool complete = false;
-        if (ftsPage(e, t, &complete) != FLATSQL_OK || complete) return;
+        if (ftsPage(e, t, FtsWork::Idle, &complete) != FLATSQL_OK || complete) return;
         // The page releases ftsMu before the budget check and another page.
     } while (monoNs() - start < kFtsTickBudgetNs);
 }

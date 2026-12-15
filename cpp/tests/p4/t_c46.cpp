@@ -210,12 +210,52 @@ FLATSQL_TEST(t_fts_record_envelopes) {
 // rows (its index has nothing to build), not "building".
 FLATSQL_TEST(t_fts_empty_type) {
     const std::string root = scratchDir("t_fts_empty_type");
+    auto insert = [](const std::string& type, const std::vector<uint8_t>& frame) {
+        Batch b;
+        b.type = type;
+        b.peer = "synthetic-peer";
+        In rec;
+        rec.frame = frame;
+        rec.ts = 1790000000;
+        b.recs.push_back(std::move(rec));
+        return put(b);
+    };
+    auto checkEmpty = [&]() {
+        CHECK(ftsState("CAT") == "ready", ftsState("CAT"));
+        const Result r = search("CAT", "lorem");
+        CHECK(r.status == FLATSQL_OK && r.rows.empty(), std::to_string(r.status) + " " + r.err);
+        CHECK(fs::exists(root + "/T/CAT.idx"), "durable registry");
+        for (const auto* suffix : {"", "-wal", "-journal"})
+            CHECK(!fs::exists(root + "/T/CAT.fts" + suffix), "unused full-text cache");
+    };
     REQUIRE(openEngine(root) == FLATSQL_OK, "open");
     REQUIRE(registerType(catType()) == FLATSQL_OK, "register");
-    CHECK(ftsState("CAT") == "ready", ftsState("CAT"));
-    const Result r = search("CAT", "lorem");
-    CHECK(r.status == FLATSQL_OK && r.rows.empty(), std::to_string(r.status) + " " + r.err);
-    closeEngine();
+    // The idle worker visits types in registration order. Wait for actual
+    // extraction on the next type before inspecting the untouched one.
+    TestType mpe = mpeType();
+    mpe.fullText = true;
+    REQUIRE(registerType(mpe) == FLATSQL_OK, "register active type");
+    REQUIRE(insert("MPE", mpeFrame("active", 1789000000)).status == FLATSQL_OK, "write MPE");
+    REQUIRE(ftsCaughtUp("MPE", 1), "active type indexed");
+    CHECK(search("MPE", "active").rows.size() == 1, "active type searchable");
+    checkEmpty();
+    REQUIRE(closeEngine() == FLATSQL_OK, "close with unused type");
+
+    REQUIRE(openEngine(root) == FLATSQL_OK, "reopen empty type");
+    REQUIRE(ftsCaughtUp("MPE", 1), "active index restored");
+    checkEmpty();
+    const auto frame = catFrame(77, "CAT-77", "lorem");
+    REQUIRE(insert("CAT", frame).status == FLATSQL_OK, "first CAT write");
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) REQUIRE(openEngine(root) == FLATSQL_OK, "reopen populated type");
+        REQUIRE(ftsCaughtUp("CAT", 1), "first record indexed");
+        TlvW w;
+        w.text(1, "CAT").u8(2, 1).text(18, "lorem").u64(3, 1000);
+        const Result hit = call(FLATSQL_OPC_SCAN, w.b);
+        REQUIRE(hit.status == FLATSQL_OK && hit.rows.size() == 1, "first record searchable");
+        CHECK(hit.s(0, "data") == std::string(frame.begin() + 4, frame.end()), "record unchanged");
+        REQUIRE(closeEngine() == FLATSQL_OK, "close populated type");
+    }
     removeTree(root);
 }
 
