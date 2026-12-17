@@ -253,6 +253,10 @@ file_identifier "$FMB";
 What the vectors cover:
 - `ROWS` and `GROUPS` hold every column of format 4's row `r`.
 - `DICTIONARY` covers `node`, `batch`, `ckey`, `url` and the type's `tok`.
+  A batch goes when its last instance goes, with no entry in the stream: a
+  rebuild drops the batches no instance holds when it ends. Its id is not
+  given out again in the generation (`meta.batchhigh`), and the same batch
+  stored again later gets a new entry and id.
   `OBJECT_KEY` entries are written only for sealed rows; their one `TEXT` is
   the key typed as the extractor gives it: `i` + decimal for an integer key,
   `s` + the text for a string key. Other rows' object
@@ -543,6 +547,8 @@ Basis: FlatSQL 3.10.0's replay gate (`REPLAY_CHECKPOINT_PREPARE`, native):
 **LSM.**
 - When a kind has 4 segments at a level, they merge into one at the next level
   (newest wins; tombstones drop the rows they name).
+- A `DICTIONARY` segment can list a batch that has gone. A reader takes only
+  the batches its `INSTANCES` hold, and a merge leaves the others out.
 - `REPLACES` names the inputs, which become dead frames.
 - Row-order segments merge only with neighbors in seq order, and a merge's
   output stays at most 1/8 of the feed's live rows (at least 4,096). The

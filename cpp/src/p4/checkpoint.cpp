@@ -99,7 +99,15 @@ bool instanceEqual(const InstCount& a,const InstCount& b) {
 bool tokenEqual(const TokCount& a,const TokCount& b) {
     return a.n==b.n && a.bytes==b.bytes && a.mints==b.mints && a.maxts==b.maxts && a.maxseq==b.maxseq;
 }
-int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,SegmentData* out) {
+// The batches that instances hold. A dictionary segment also lists batches that
+// went with their last instance; a reader or a merge given the held ones leaves
+// the others out.
+std::set<uint32_t> heldBatches(const std::map<InstId,InstCount>& instances) {
+    std::set<uint32_t> held;
+    for(const auto& x:instances) if(x.second.n) held.insert(held.end(),x.first.first);
+    return held;
+}
+int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,SegmentData* out,const std::set<uint32_t>* batches=nullptr) {
     std::vector<uint64_t> storage; uint32_t n=0;
     int32_t rc=frame(stream,desc.offset,&storage,&n); if(rc!=FLATSQL_OK || n!=desc.length) return FLATSQL_E_CORRUPT;
     const auto* p=reinterpret_cast<const uint8_t*>(storage.data());
@@ -108,7 +116,12 @@ int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,Segment
     const auto* s=GetFSG(p);
     if(s->SELF_OFFSET()!=desc.offset || s->FEED_ID()!=f->fid || s->KIND()!=desc.kind || s->LEVEL()!=desc.level ||
        s->COVERS_THROUGH()!=desc.coversThrough || s->MIN_SEQ()!=desc.minSeq || s->MAX_SEQ()!=desc.maxSeq || desc.kind>kFsgMaxKind) return FLATSQL_E_CORRUPT;
-    if(s->ENTRIES()) for(const auto* e:*s->ENTRIES()) { auto d=entry(e); if(!d.id) return FLATSQL_E_CORRUPT; out->dictionary[{d.kind,d.id}]=std::move(d); }
+    size_t left=0;
+    if(s->ENTRIES()) for(const auto* e:*s->ENTRIES()) {
+        if(!e->ID()) return FLATSQL_E_CORRUPT;
+        if(batches && e->KIND()==fmbDictKind_BATCH && !batches->count(e->ID())) { left++; continue; }
+        auto d=entry(e); out->dictionary[{d.kind,d.id}]=std::move(d);
+    }
     if(s->LATEST()) for(const auto* e:*s->LATEST()) {
         if(!e->OBJECT_KEY_ID() || e->RESERVED()) return FLATSQL_E_CORRUPT;
         out->latest[e->OBJECT_KEY_ID()]={e->OBJECT_KEY_ID(),e->EPOCH(),e->RID(),e->ROW_REF()};
@@ -125,7 +138,7 @@ int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,Segment
     if(s->PAIRS()) for(const auto* e:*s->PAIRS()) {
         if(desc.kind==4) out->tombstones.insert(e->KEY_HI()); else out->pairs.push_back({e->KEY_HI(),e->KEY_LO(),e->RID(),e->ROW_REF()});
     }
-    return out->size(desc.kind)==desc.entries?FLATSQL_OK:FLATSQL_E_CORRUPT;
+    return out->size(desc.kind)+left==desc.entries?FLATSQL_OK:FLATSQL_E_CORRUPT;
 }
 void merge(SegmentData* dst,const SegmentData& src) {
     for(const auto& x:src.dictionary) dst->dictionary[x.first]=x.second;
@@ -347,15 +360,17 @@ int32_t dropDead(Conn* c,const std::set<uint64_t>& tombstones,std::vector<FsgPai
 // This plan's own segments by offset, merged from memory.
 using MadeSegments=std::map<uint64_t,SegmentData>;
 // Merges the four inputs into one segment a level up (FORMAT.md section 6),
-// the later input winning. filter, when set, edits the merged data first.
+// the later input winning. filter, when set, edits the merged data first;
+// batches, when set, are the ones a dictionary keeps.
 int32_t mergeFour(Feed* f,Stream* stream,const CheckpointSegment* inputs,const Counters& counters,uint64_t* cursor,
-                  MadeSegments* made,CheckpointPlan* plan,CheckpointSegment* desc,const std::function<int32_t(SegmentData*)>& filter={}) {
+                  MadeSegments* made,CheckpointPlan* plan,CheckpointSegment* desc,const std::function<int32_t(SegmentData*)>& filter={},
+                  const std::set<uint32_t>* batches=nullptr) {
     AllocStageScope st("checkpoint segment merge",nullptr);
     SegmentData combined; std::vector<uint64_t> replaces;
     for(size_t i=0;i<4;i++) {
         const auto& d=inputs[i]; auto own=made->find(d.offset);
         if(own!=made->end()) { merge(&combined,own->second); made->erase(own); }
-        else { SegmentData part; const int32_t rc=readSegment(f,stream,d,&part); if(rc!=FLATSQL_OK) return rc; merge(&combined,part); }
+        else { SegmentData part; const int32_t rc=readSegment(f,stream,d,&part,batches); if(rc!=FLATSQL_OK) return rc; merge(&combined,part); }
         replaces.push_back(d.offset);
     }
     if(filter) { const int32_t rc=filter(&combined); if(rc!=FLATSQL_OK) return rc; }
@@ -564,7 +579,15 @@ int32_t checkpointReadAt(Feed* f,Stream* stream,uint64_t offset,CheckpointState*
     std::sort(out.segments.begin(),out.segments.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return a.offset<b.offset;});
     SegmentData data;
     // Row orders are read (and digest-checked) when a reader first needs them (fsg.cpp).
-    for(const auto& d:out.segments) { if(d.kind>=kFsgSeq) continue; SegmentData part; if(readSegment(f,stream,d,&part)!=FLATSQL_OK) return fail(); merge(&data,part); }
+    // The instances first: they say which batches of the dictionary to keep.
+    std::set<uint32_t> held;
+    for(const bool dictionary:{false,true}) {
+        for(const auto& d:out.segments) {
+            if(d.kind>=kFsgSeq || (d.kind==0)!=dictionary) continue;
+            SegmentData part; if(readSegment(f,stream,d,&part,&held)!=FLATSQL_OK) return fail(); merge(&data,part);
+        }
+        if(!dictionary) held=heldBatches(data.instances);
+    }
     out.dictionary=std::move(data.dictionary); out.latest=std::move(data.latest); out.instances=std::move(data.instances); out.tombstones=std::move(data.tombstones);
     for(auto it=out.latest.begin();it!=out.latest.end();) { if(!it->second.rid) it=out.latest.erase(it); else ++it; }
     for(auto it=out.instances.begin();it!=out.instances.end();) {
@@ -637,6 +660,7 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
             made[desc.offset]=std::move(part); out.segments.push_back(desc);
         }
     }
+    const std::set<uint32_t> held=heldBatches(out.instances);
     for(uint8_t kind=0;kind<=kFsgMaxKind;kind++) if(deltas[kind].size(kind)) {
         // Recovery accepts frames up to 128 MiB. A fresh whole-feed row
         // order can exceed that bound; write independently sorted runs.
@@ -666,7 +690,7 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
             std::sort(inputs.begin(),inputs.end(),[](const CheckpointSegment& a,const CheckpointSegment& b){return a.offset<b.offset;}); inputs.resize(4);
             // LATEST deltas already include zero-rid deletion markers. Applying
             // the tombstone union again would erase a later reuse of ROW_J.
-            rc=mergeFour(f,stream,inputs.data(),counters,&cursor,&made,plan,&desc); if(rc!=FLATSQL_OK) return rc;
+            rc=mergeFour(f,stream,inputs.data(),counters,&cursor,&made,plan,&desc,{},kind==0?&held:nullptr); if(rc!=FLATSQL_OK) return rc;
             out.segments.erase(std::remove_if(out.segments.begin(),out.segments.end(),[&](const CheckpointSegment& d){return std::any_of(inputs.begin(),inputs.end(),[&](const CheckpointSegment& x){return x.offset==d.offset;});}),out.segments.end()); out.segments.push_back(desc);
         }
     }

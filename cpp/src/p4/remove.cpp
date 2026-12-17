@@ -97,8 +97,9 @@ void supersedeOp(Engine* e, Type* t, WriteTask* task) {
             } else {
                 // reload: a newer snapshot may hold batches the cache lacks
                 std::lock_guard<std::mutex> g(f->dictMu);
-                for (size_t i = 0; i < f->dict.batch.size(); i++)
-                    if (f->dict.batch[i].batch != keep) drop.push_back(uint32_t(i + 1));
+                for (const auto& kv : f->dict.batch)
+                    if (kv.second.batch != keep) drop.push_back(kv.first);
+                std::sort(drop.begin(), drop.end());
             }
             writerUnpin(e, f);
         }
