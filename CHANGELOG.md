@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.12.23
+
+- A batch leaves a feed's dictionary when its last record goes (stack issue
+  1378). Until now every batch a feed ever stored stayed in its table, in the
+  engine's memory and in every checkpoint. Twelve production feeds of about
+  1,060 live rows held 2.96 million batches, in an engine that kept reaching
+  its 4 GiB.
+  - Checkpoints and their merges leave the gone batches out, and so does a
+    rebuild from the stream.
+  - A file of an older version is cleaned when it opens.
+  - A batch id is not given out again. The same batch stored again later
+    gets a new dictionary entry. The store format is unchanged.
+
 ## 3.12.22
 
 - Idle maintenance leaves the full-text cache unopened for an unused type

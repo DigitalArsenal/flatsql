@@ -664,10 +664,32 @@ uint32_t internNode(DictTxn& dt, Feed* f, Conn* c, const std::string& producer, 
 
 uint32_t internBatch(DictTxn& dt, Feed* f, Conn* c, const RowR& x, int* rc) {
     const std::string k = batchKey(x.batch, x.ppeer, x.pkey);
-    if (const uint32_t known = dictId(f, dt, false, k)) return known;
     Dict& d = dt.add;
+    sqlite3_stmt* q = nullptr;
+    if (const uint32_t known = dictId(f, dt, false, k)) {
+        if (known > dt.batch0 || dt.known.count(known)) return known;
+        // A reader of an older snapshot can have loaded a batch that is gone.
+        q = c->get(S_BATCH_IN);
+        if (!q) {
+            *rc = SQLITE_ERROR;
+            return 0;
+        }
+        sqlite3_bind_int64(q, 1, known);
+        const int r = sqlite3_step(q);
+        sqlite3_reset(q);
+        if (r == SQLITE_ROW) {
+            dt.known.insert(known);
+            return known;
+        }
+        if (r != SQLITE_DONE) {
+            *rc = r;
+            return 0;
+        }
+        auto own = d.batchId.find(k);
+        if (own != d.batchId.end()) return own->second;
+    }
     const uint32_t id = dt.batch0 + uint32_t(d.batch.size() + 1);
-    sqlite3_stmt* q = c->get(S_BATCH_INS);
+    q = c->get(S_BATCH_INS);
     if (!q) {
         *rc = SQLITE_ERROR;
         return 0;
@@ -682,7 +704,7 @@ uint32_t internBatch(DictTxn& dt, Feed* f, Conn* c, const RowR& x, int* rc) {
         *rc = r;
         return 0;
     }
-    d.batch.push_back(BatchDef{x.batch, x.ppeer, x.pkey});
+    d.batch[id] = BatchDef{x.batch, x.ppeer, x.pkey};
     d.batchId[k] = id;
     return id;
 }
@@ -759,13 +781,16 @@ void InstTxn::publish(Feed* f) {
 
 void DictTxn::begin(const Dict& d) {
     node0 = uint32_t(d.node.size());
-    batch0 = uint32_t(d.batch.size());
+    batch0 = d.batchHigh;
     add = Dict();
+    gone.clear();
+    known.clear();
 }
 
-// Ids only grow, densely from 1: an addition a reader already loaded from the
-// committed file is there; a gap (the feed's dictionary behind the file) is
-// left to the next load.
+// Ids only grow (a node's densely from 1): an addition a reader already loaded
+// from the committed file is there; a gap (the feed's dictionary behind the
+// file) is left to the next load. The batches the transaction removed go last:
+// one it added can be among them.
 void DictTxn::publish(Dict& d) {
     for (size_t i = 0; i < add.node.size(); i++) {
         const uint32_t id = node0 + uint32_t(i + 1);
@@ -777,17 +802,23 @@ void DictTxn::publish(Dict& d) {
         d.nodeId[nodeKey(add.node[i].producer, add.node[i].peer)] = id;
         d.node.push_back(std::move(add.node[i]));
     }
-    for (size_t i = 0; i < add.batch.size(); i++) {
-        const uint32_t id = batch0 + uint32_t(i + 1);
-        if (id <= d.batch.size()) continue;
-        if (id != d.batch.size() + 1) {
-            d.loaded = false;
-            break;
+    if (!add.batch.empty() && batch0 > d.batchHigh) d.loaded = false;
+    else {
+        d.batchHigh = std::max(d.batchHigh, batch0 + uint32_t(add.batch.size()));
+        for (auto& kv : add.batch) {
+            d.batchId[batchKey(kv.second.batch, kv.second.ppeer, kv.second.pkey)] = kv.first;
+            d.batch[kv.first] = std::move(kv.second);
         }
-        d.batchId[batchKey(add.batch[i].batch, add.batch[i].ppeer, add.batch[i].pkey)] = id;
-        d.batch.push_back(std::move(add.batch[i]));
+    }
+    for (const uint32_t id : gone) {
+        auto it = d.batch.find(id);
+        if (it == d.batch.end()) continue;
+        auto key = d.batchId.find(batchKey(it->second.batch, it->second.ppeer, it->second.pkey));
+        if (key != d.batchId.end() && key->second == id) d.batchId.erase(key);
+        d.batch.erase(it);
     }
     add = Dict();
+    gone.clear();
 }
 
 // ---- a feed's index transaction in a commit round -------------------------------------------------------
@@ -1350,8 +1381,9 @@ int32_t appendMetadata(FileTxn& x, std::string* err) {
         x.metadata.dictionary.push_back(FmbEntry{1, x.dict.node0 + uint32_t(i + 1), {d.producer, d.peer}});
     }
     for (size_t i = 0; i < x.dict.add.batch.size(); ++i) {
-        const BatchDef& d = x.dict.add.batch[i];
-        x.metadata.dictionary.push_back(FmbEntry{2, x.dict.batch0 + uint32_t(i + 1), {d.batch, d.ppeer, d.pkey}});
+        const uint32_t id = x.dict.batch0 + uint32_t(i + 1);
+        const BatchDef& d = x.dict.add.batch.at(id);
+        x.metadata.dictionary.push_back(FmbEntry{2, id, {d.batch, d.ppeer, d.pkey}});
     }
     int32_t st = FLATSQL_OK;
     std::shared_ptr<Stream> stream = streamCur(x.f, &st);
@@ -1437,6 +1469,14 @@ int32_t fileCommit(Engine* e, Type* t, FileTxn& x, std::string* err) {
         sqlite3_bind_text(q, 13, ic.url.data(), int(ic.url.size()), SQLITE_STATIC);
         bad(sqlite3_step(q));
         sqlite3_reset(q);
+    }
+    if (rc == SQLITE_OK) {
+        std::set<uint32_t> ids;
+        for (const auto& kv : x.inst.changed)
+            if (kv.second.n <= 0) ids.insert(kv.first.first);
+        for (const auto& kv : x.dict.add.batch) ids.insert(kv.first);
+        const std::vector<uint32_t> maybe(ids.begin(), ids.end());
+        bad(batchPrune(c, &maybe, &x.dict.gone));
     }
     for (auto it = x.tokc.begin(); it != x.tokc.end();) {
         if (it->second.n <= 0) it = x.tokc.erase(it);

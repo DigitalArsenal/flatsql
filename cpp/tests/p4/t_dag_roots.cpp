@@ -12,8 +12,11 @@
 // over 1 MiB. It stops the engine,
 // opens it again and, each from an empty DAG cache (as after a reopen),
 // reads the commits root at the committed point, FEED_ROOT, and hashes of
-// RANGES and DROPS, and checks them against the values the engine computed
-// before its DAG cache kept digest prefixes (FlatSQL 3.12.10).
+// RANGES and DROPS, and checks them against fixed values. 3.12.10 gave the
+// first ones, before its DAG cache kept digest prefixes. 3.12.23 gave these:
+// the two supersedes take every row of b0 and of b1, whose later rounds now
+// enter the dictionary again, 136 bytes of stream. Without the supersedes
+// 3.12.22 and 3.12.23 give equal answers.
 //
 // flatsql_p4_collide_test runs the same test with every frame's digest
 // prefix equal (FLATSQL_TEST_PREFIX_COLLIDE): the answers are the same.
@@ -88,12 +91,12 @@ bool deleteCids(const std::vector<std::array<uint8_t, 36>>& cids) {
 }  // namespace
 
 FLATSQL_TEST(t_dag_roots) {
-    // Values from FlatSQL 3.12.10 (main before the 24-byte frame entries).
-    const std::string kCommitsRoot = "01701220f631ed8ed4703c1106e9c1f8dca2eb0e36eb40d26dc92ddb8a0d29581c50bfcf";
-    const std::string kFeedRoot = "01701220287180aef19d17fe3073a3948cd256d5c5d19b46bc80a52e75e31e438d52019d";
-    const long long kFeedRootUnit = 3751192, kGeneration = 0;
-    const std::string kRanges = "1171:57833bf96e0112942b1888017889ee6e";
-    const std::string kDrops = "479:3c810c327203751a550aed3061126781";
+    // Values from FlatSQL 3.12.23.
+    const std::string kCommitsRoot = "01701220005fe16609c2f1fef2e703d75cca5d742f8b15112d350b21bd544670a88a13d5";
+    const std::string kFeedRoot = "01701220c467158ee444c19fc7fedcf556f618a0946a4c98b8395832d93ae1f175e352e2";
+    const long long kFeedRootUnit = 3751328, kGeneration = 0;
+    const std::string kRanges = "1171:9585086f850cdd4014ef1fa8f24d8a03";
+    const std::string kDrops = "479:2b4ef177246bf2dc6d587132809a1b97";
 
     // A fixed wall clock: an FMB holds its round's clock (COMMITTED_AT), so
     // the stream's bytes, and every CID over them, depend on it.

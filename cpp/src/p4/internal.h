@@ -275,7 +275,7 @@ enum StmtId : int {
     // feed file
     S_R_SEQ, S_R_FRAME, S_R_INS, S_R_DEL, S_R_URL, S_R_OFF, S_R_MAXRID, S_META_SET, S_META_GEN,
     S_NODE_INS, S_BATCH_INS, S_CKEY_GET, S_CKEY_INS, S_URL_GET, S_URL_TEXT, S_URL_INS, S_CKEY_TEXT,
-    S_INST_PUT, S_INST_DEL, S_R_CID, S_R_CIDSCAN, S_IDENT_GET, S_IDENT_INS, S_TOKC_PUT, S_TOKC_DEL,
+    S_INST_PUT, S_INST_DEL, S_BATCH_HELD, S_BATCH_IN, S_BATCH_DEL, S_R_CID, S_R_CIDSCAN, S_IDENT_GET, S_IDENT_INS, S_TOKC_PUT, S_TOKC_DEL,
     S_R_STAGE, S_IDST_INS, S_OKEY_INS,
     S_COUNT
 };
@@ -418,9 +418,12 @@ struct NodeDef {
 struct BatchDef {
     std::string batch, ppeer, pkey;
 };
+// A batch is kept while an instance holds it; its id is never given out again
+// in the file, so batchHigh counts the ids of the batches that went too.
 struct Dict {
-    std::vector<NodeDef> node;    // index id-1
-    std::vector<BatchDef> batch;  // index id-1
+    std::vector<NodeDef> node;  // index id-1
+    std::unordered_map<uint32_t, BatchDef> batch;
+    uint32_t batchHigh = 0;  // the highest batch id the file has given out
     std::unordered_map<std::string, uint32_t> nodeId, batchId;
     bool loaded = false;
 };
@@ -1042,6 +1045,9 @@ int writeTokc(Type* t, Conn* c, const std::map<uint32_t, TokCount>& before, cons
 bool dictEnsure(Feed* f, Conn* c);
 bool dictNode(Feed* f, Conn* c, uint32_t id, NodeDef* out);
 bool dictBatch(Feed* f, Conn* c, uint32_t id, BatchDef* out);
+// Removes the batches no instance holds: of ids (gone gets the removed), or of
+// the whole table when ids is null. In the caller's write transaction.
+int batchPrune(Conn* c, const std::vector<uint32_t>* ids, std::vector<uint32_t>* gone);
 std::string dictCkey(Conn* c, uint32_t id);  // "" for 0
 std::string dictUrl(Conn* c, uint32_t id);   // "" for 0
 // The seq of a CID in a feed file (0: none): its staged rows (st, pinned before
@@ -1124,8 +1130,10 @@ struct InstTxn {
 // the feed's when it began); the feed's dictionary is never copied. Interning
 // looks in the feed's (Feed::dictMu), then in these; the commit publishes them.
 struct DictTxn {
-    uint32_t node0 = 0, batch0 = 0;  // the feed's entries when the transaction began
+    uint32_t node0 = 0, batch0 = 0;  // the feed's entries and highest batch id when the transaction began
     Dict add;
+    std::vector<uint32_t> gone;       // batches whose last instance the transaction removed
+    std::set<uint32_t> known;         // batch ids of the feed's dictionary found in this file
     void begin(const Dict& d);
     void publish(Dict& d);  // Feed::dictMu held
 };

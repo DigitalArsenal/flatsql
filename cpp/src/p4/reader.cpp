@@ -226,7 +226,7 @@ struct DictView {
     std::deque<NodeDef> nodes;
     std::deque<BatchDef> batches;
     std::vector<const NodeDef*> nodeOf;    // id -> entry
-    std::vector<const BatchDef*> batchOf;  // id -> entry
+    std::unordered_map<uint32_t, const BatchDef*> batchOf;  // id -> entry
     std::unordered_map<uint32_t, std::string> ckeys, urls;
     const NodeDef* node(Feed* f, Conn* c, uint32_t id) {
         if (id < nodeOf.size() && nodeOf[id]) return nodeOf[id];
@@ -237,10 +237,10 @@ struct DictView {
         return nodeOf[id] = &nodes.back();
     }
     const BatchDef* batch(Feed* f, Conn* c, uint32_t id) {
-        if (id < batchOf.size() && batchOf[id]) return batchOf[id];
+        auto it = batchOf.find(id);
+        if (it != batchOf.end()) return it->second;
         BatchDef d;
         if (!dictBatch(f, c, id, &d)) return nullptr;
-        if (id >= batchOf.size()) batchOf.resize(size_t(id) + 1);
         batches.push_back(std::move(d));
         return batchOf[id] = &batches.back();
     }

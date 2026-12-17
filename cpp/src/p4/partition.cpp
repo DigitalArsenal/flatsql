@@ -370,6 +370,14 @@ int32_t fileHoldsSeq(Conn* c, int64_t seq, bool* held) {
 
 // ---- the dictionary -------------------------------------------------------------------------------
 namespace {
+// The highest batch id the file has given out, its pruned ones included.
+int64_t batchHighOf(Conn* c) {
+    sqlite3_stmt* q = c->sql("SELECT max(coalesce((SELECT v FROM meta WHERE k='batchhigh'), 0), coalesce((SELECT max(id) FROM batch), 0))");
+    const int r = q ? sqlite3_step(q) : SQLITE_ERROR;
+    const int64_t high = r == SQLITE_ROW ? sqlite3_column_int64(q, 0) : -1;
+    if (q) sqlite3_reset(q);
+    return high;
+}
 // Loads the node and batch tables through c (ids only grow; a reload adds
 // what a newer snapshot has). dictMu held.
 bool dictLoad(Feed* f, Conn* c) {
@@ -389,17 +397,19 @@ bool dictLoad(Feed* f, Conn* c) {
     if (r != SQLITE_DONE && r != SQLITE_ROW) return false;
     q = c->sql("SELECT id, batch, ppeer, pkey FROM batch WHERE id>?1 ORDER BY id");
     if (!q) return false;
-    sqlite3_bind_int64(q, 1, int64_t(d.batch.size()));
+    sqlite3_bind_int64(q, 1, int64_t(d.batchHigh));
     while ((r = sqlite3_step(q)) == SQLITE_ROW) {
         const uint32_t id = uint32_t(sqlite3_column_int64(q, 0));
-        if (id != d.batch.size() + 1) break;
         BatchDef b{reinterpret_cast<const char*>(sqlite3_column_text(q, 1)), reinterpret_cast<const char*>(sqlite3_column_text(q, 2)),
                    reinterpret_cast<const char*>(sqlite3_column_text(q, 3))};
         d.batchId[batchKey(b.batch, b.ppeer, b.pkey)] = id;
-        d.batch.push_back(std::move(b));
+        d.batch[id] = std::move(b);
     }
     sqlite3_reset(q);
-    if (r != SQLITE_DONE && r != SQLITE_ROW) return false;
+    if (r != SQLITE_DONE) return false;
+    const int64_t high = batchHighOf(c);
+    if (high < 0) return false;
+    d.batchHigh = std::max(d.batchHigh, uint32_t(high));
     d.loaded = true;
     return true;
 }
@@ -423,10 +433,65 @@ bool dictNode(Feed* f, Conn* c, uint32_t id, NodeDef* out) {
 bool dictBatch(Feed* f, Conn* c, uint32_t id, BatchDef* out) {
     std::lock_guard<std::mutex> g(f->dictMu);
     if (id == 0) return false;
-    if (id > f->dict.batch.size() && !dictLoad(f, c)) return false;
-    if (id > f->dict.batch.size()) return false;
-    *out = f->dict.batch[id - 1];
-    return true;
+    if (id > f->dict.batchHigh && !dictLoad(f, c)) return false;
+    auto it = f->dict.batch.find(id);
+    if (it != f->dict.batch.end()) {
+        *out = it->second;
+        return true;
+    }
+    // A batch that went after c's snapshot began: c still holds it.
+    sqlite3_stmt* q = c->sql("SELECT batch, ppeer, pkey FROM batch WHERE id=?1");
+    if (!q) return false;
+    sqlite3_bind_int64(q, 1, id);
+    const bool held = sqlite3_step(q) == SQLITE_ROW;
+    if (held)
+        *out = BatchDef{reinterpret_cast<const char*>(sqlite3_column_text(q, 0)), reinterpret_cast<const char*>(sqlite3_column_text(q, 1)),
+                        reinterpret_cast<const char*>(sqlite3_column_text(q, 2))};
+    sqlite3_reset(q);
+    return held;
+}
+
+int batchPrune(Conn* c, const std::vector<uint32_t>* ids, std::vector<uint32_t>* gone) {
+    bool noted = false;
+    auto note = [&]() {  // before the first delete: the highest id may be among them
+        if (noted) return SQLITE_OK;
+        const int64_t high = batchHighOf(c);
+        sqlite3_stmt* q = high < 0 ? nullptr : c->get(S_META_SET);
+        if (!q) return SQLITE_ERROR;
+        sqlite3_bind_text(q, 1, "batchhigh", -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, high);
+        const int r = sqlite3_step(q);
+        sqlite3_reset(q);
+        noted = r == SQLITE_DONE;
+        return noted ? SQLITE_OK : r;
+    };
+    if (!ids) {  // the whole table
+        sqlite3_stmt* q = c->sql("SELECT 1 FROM batch WHERE NOT EXISTS(SELECT 1 FROM inst WHERE b=batch.id) LIMIT 1");
+        const int r = q ? sqlite3_step(q) : SQLITE_ERROR;
+        if (q) sqlite3_reset(q);
+        if (r == SQLITE_DONE) return SQLITE_OK;
+        if (r != SQLITE_ROW) return r;
+        const int n = note();
+        return n == SQLITE_OK ? c->exec("DELETE FROM batch WHERE NOT EXISTS(SELECT 1 FROM inst WHERE b=batch.id)") : n;
+    }
+    for (const uint32_t id : *ids) {
+        sqlite3_stmt* q = c->get(S_BATCH_HELD);
+        if (!q) return SQLITE_ERROR;
+        sqlite3_bind_int64(q, 1, id);
+        int r = sqlite3_step(q);
+        sqlite3_reset(q);
+        if (r == SQLITE_ROW) continue;
+        if (r != SQLITE_DONE) return r;
+        if ((r = note()) != SQLITE_OK) return r;
+        q = c->get(S_BATCH_DEL);
+        if (!q) return SQLITE_ERROR;
+        sqlite3_bind_int64(q, 1, id);
+        r = sqlite3_step(q);
+        sqlite3_reset(q);
+        if (r != SQLITE_DONE) return r;
+        if (gone) gone->push_back(id);
+    }
+    return SQLITE_OK;
 }
 
 namespace {
@@ -584,6 +649,14 @@ int32_t feedOpen(Type* t, Feed* f, std::vector<int64_t>* moved, std::string* err
     if(format) sqlite3_reset(format);
     if(formatValue!=5) { writerUnpin(e,f); return formatValue==4?FLATSQL_E_FORMAT:FLATSQL_E_CORRUPT; }
     st=recoverFeed(t,f,c,moved,err);
+    // A file of 3.12.22 or older kept every batch; a replay brings them back.
+    if(st==FLATSQL_OK && !f->quarantined) {
+        int rc=c->exec("BEGIN IMMEDIATE");
+        if(rc==SQLITE_OK) rc=batchPrune(c,nullptr,nullptr);
+        if(rc==SQLITE_OK) rc=c->exec("COMMIT"); else c->exec("ROLLBACK");
+        if(rc!=SQLITE_OK) { writerUnpin(e,f); return statusOfSqlite(rc); }
+        std::lock_guard<std::mutex> lock(f->dictMu); f->dict=Dict();
+    }
     FileMeta m; std::map<InstId,InstCount> inst; std::map<uint32_t,TokCount> tokc;
     int rc=st==FLATSQL_OK?readMeta(c,&m):SQLITE_ERROR;
     const auto checkpoint=f->checkpoint;
@@ -600,11 +673,11 @@ int32_t feedOpen(Type* t, Feed* f, std::vector<int64_t>* moved, std::string* err
                 dictionary.node[d.id-1]={d.text[0],d.text[1]};
                 dictionary.nodeId[nodeKey(d.text[0],d.text[1])]=d.id;
             } else if(d.kind==2 && d.id && d.text.size()==3) {
-                if(dictionary.batch.size()<d.id) dictionary.batch.resize(d.id);
-                dictionary.batch[d.id-1]={d.text[0],d.text[1],d.text[2]};
+                dictionary.batch[d.id]={d.text[0],d.text[1],d.text[2]};
                 dictionary.batchId[batchKey(d.text[0],d.text[1],d.text[2])]=d.id;
             }
         }
+        const int64_t high=batchHighOf(c); if(high<0) rc=SQLITE_ERROR; else dictionary.batchHigh=uint32_t(high);
         dictionary.loaded=true;
         { std::lock_guard<std::mutex> lock(f->dictMu); f->dict=std::move(dictionary); }
     } else {
