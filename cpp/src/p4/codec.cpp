@@ -301,7 +301,7 @@ void encodeStore(uint8_t out[64], const uint8_t uuid[16], int64_t createdMs, uin
     std::memset(out, 0, 64);
     st32(out, 0x34515346u);  // "FSQ4"
     st16(out + 4, 5);
-    st16(out + 6, 1);
+    st16(out + 6, kStoreLayout);
     std::memcpy(out + 8, uuid, 16);
     st64(out + 24, uint64_t(createdMs));
     st64(out + 32, floor);
@@ -325,6 +325,7 @@ void decodeMarkers(const uint8_t* s, size_t sn, const uint8_t* m, size_t mn, Mar
             k->storeValid = true;
             k->format = ld16(s + 4);
             k->layout = ld16(s + 6);
+            k->unlimited = k->layout == 2 || (k->layout > 2 && (ld32(s + 44) & kStoreUnlimited));
             std::memcpy(k->uuid, s + 8, 16);
             k->createdMs = int64_t(ld64(s + 24));
             k->gseqFloor = ld64(s + 32);

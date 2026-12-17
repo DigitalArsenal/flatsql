@@ -195,7 +195,7 @@ FLATSQL_TEST(t_sql_unlimited_promotion_recovery) {
     std::vector<uint8_t> original;
     REQUIRE(p4::ioReadAll(root+"/STORE",&original)==FLATSQL_OK,"original marker");
     auto promoted=original;
-    p4::st16(promoted.data()+6,2);
+    p4::st32(promoted.data()+44,p4::kStoreUnlimited);
     p4::st32(promoted.data()+56,flatsql::ps::crc32c(promoted.data(),56));
     // Intent, authoritative marker, and recovery's marker rewrite.
     for(int phase=0;phase<3;phase++) for(size_t cut=0;cut<=64;cut++) {
@@ -287,11 +287,11 @@ FLATSQL_TEST(t_sql_legacy_zero_and_missing_bound) {
         CHECK_EQ(p4::currentEngine()->findType("OMM")->spec()->a18Bound,uint32_t(10000),"legacy default");
         CHECK_EQ(closeEngine(),FLATSQL_OK,"close");
         REQUIRE(openEngine(root)==FLATSQL_OK,"reopen explicit zero or missing bound");
-        CHECK_EQ(p4::currentEngine()->markers.layout,1,"legacy zero keeps layout 1");
+        CHECK(!p4::currentEngine()->markers.unlimited,"legacy zero stays bounded");
         CHECK_EQ(p4::currentEngine()->findType("OMM")->spec()->a18Bound,uint32_t(10000),"persisted legacy default");
     }
     REQUIRE(registerType(type)==FLATSQL_OK,"explicit unlimited flag");
-    CHECK_EQ(p4::currentEngine()->markers.layout,2,"flag promotes layout");
+    CHECK(p4::currentEngine()->markers.unlimited,"flag promotes the store");
     CHECK_EQ(p4::currentEngine()->findType("OMM")->spec()->a18Bound,uint32_t(0),"flag means unlimited");
     closeEngine(); removeTree(root);
 }
@@ -305,7 +305,7 @@ FLATSQL_TEST(t_sql_registration_recovery_and_validation) {
     REQUIRE(put(ommBatch(1,8,kSrc,"synthetic")).status==FLATSQL_OK,"acknowledged rows");
     auto invalid=type; invalid.a18=0; invalid.rules += "col 1 str:OBJECT_NAME\n";
     CHECK_EQ(registerType(invalid),FLATSQL_E_FORMAT,"reject changed key rules");
-    CHECK_EQ(p4::currentEngine()->markers.layout,1,"failed registration does not promote");
+    CHECK(!p4::currentEngine()->markers.unlimited,"failed registration does not promote");
     CHECK(!p4::currentEngine()->unlimitedRelations.load(),"failed registration does not enable unlimited");
     std::vector<uint8_t> before,after;
     const auto path=root+"/T/OMM.spec";
@@ -344,7 +344,7 @@ FLATSQL_TEST(t_sql_bounded_spec_recovery) {
     REQUIRE(registerType(type)==FLATSQL_OK,"promote");
     REQUIRE(closeEngine()==FLATSQL_OK,"close promoted");
     REQUIRE(p4::ioWriteNew(path,&torn,1)==FLATSQL_OK,"torn unlimited spec");
-    CHECK_EQ(openEngine(root),FLATSQL_E_CORRUPT,"layout 2 refuses hidden unlimited type");
+    CHECK_EQ(openEngine(root),FLATSQL_E_CORRUPT,"an unlimited store refuses a hidden unlimited type");
     removeTree(root);
 }
 
@@ -357,11 +357,11 @@ FLATSQL_TEST(t_sql_registration_preflight) {
     REQUIRE(flatsql_validate_type(bytes.data(),int32_t(bytes.size()))==FLATSQL_OK,"validate unlimited");
     CHECK(!p4::currentEngine()->findType("OMM"),"validation creates no type");
     CHECK(!p4::ioExists(root+"/T/OMM.spec"),"validation writes no spec");
-    CHECK_EQ(p4::currentEngine()->markers.layout,1,"validation keeps layout");
+    CHECK(!p4::currentEngine()->markers.unlimited,"validation does not promote");
     type.rules="invalid rule syntax\n";
     CHECK_EQ(registerType(type),FLATSQL_E_ARG,"new invalid rules rejected before openType");
     CHECK(!p4::ioExists(root+"/T/OMM.spec"),"invalid registration writes no spec");
-    CHECK_EQ(p4::currentEngine()->markers.layout,1,"invalid registration keeps layout");
+    CHECK(!p4::currentEngine()->markers.unlimited,"invalid registration does not promote");
     closeEngine(); removeTree(root);
 }
 

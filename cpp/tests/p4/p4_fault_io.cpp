@@ -538,6 +538,7 @@ namespace {
 uint16_t storeLayout(const std::vector<uint8_t>& marker) {
     return marker.size()==64 ? uint16_t(marker[6]|(marker[7]<<8)) : 0;
 }
+bool storeUnlimited(const std::vector<uint8_t>& marker) { return storeLayout(marker)==3 && marker[44]==1; }
 // A bounded PNM store holding eight acknowledged records, reopened.
 void boundedEightRecords(const std::string& root) {
     auto type=faultType(); type.a18=2; type.fullText=false;
@@ -570,7 +571,7 @@ FLATSQL_TEST(t_unlimited_promotion_store_write_failure) {
         const auto root="/promotion-store-failure/"+std::to_string(variant);
         boundedEightRecords(root);
         const auto original=fs.contents(root+"/STORE");
-        REQUIRE(storeLayout(original)==1,"bounded layout");
+        REQUIRE(storeLayout(original)==3 && !storeUnlimited(original),"bounded store");
         storeFailureCode.store(variant==1?FLATSQL_IO_ERR_NOSPACE:FLATSQL_IO_ERR_IO);
         storeFailureWrites.store(variant==2?2:1);
         auto type=faultType(); type.a18=0; type.fullText=false;
@@ -579,7 +580,7 @@ FLATSQL_TEST(t_unlimited_promotion_store_write_failure) {
         CHECK(status!=FLATSQL_OK,"injected STORE failure is reported");
         const auto running=fs.contents(root+"/STORE");
         if(variant<2) {
-            CHECK(running==original,"running store keeps its complete layout-1 marker");
+            CHECK(running==original,"running store keeps its complete bounded marker");
             CHECK(!fs.exists(root+"/STORE.unlimited"),"rejected promotion leaves no intent");
         } else {
             CHECK(fs.exists(root+"/STORE.unlimited"),"an unrestorable marker keeps the complete intent");
@@ -587,13 +588,13 @@ FLATSQL_TEST(t_unlimited_promotion_store_write_failure) {
         REQUIRE(closeEngine()==FLATSQL_OK,"close");
         fs.crash(FaultFs::kDropAll,uint64_t(variant));
         REQUIRE(openEngine(root)==FLATSQL_OK,"reopen after the failed promotion");
-        CHECK_EQ(storeLayout(fs.contents(root+"/STORE")),uint16_t(variant<2?1:2),
+        CHECK_EQ(storeUnlimited(fs.contents(root+"/STORE")),variant>=2,
                  variant<2?"a promotion that returned an error never takes effect":"the intent completes the promotion");
         CHECK(!fs.exists(root+"/STORE.unlimited"),"no intent after reopen");
         CHECK_EQ(fp::currentEngine()->findType("PNM")->spec()->a18Bound,2u,"spec stays bounded");
         requireEightRecords("all acknowledged records after the failed promotion");
         REQUIRE(registerType(type)==FLATSQL_OK,"a later promotion succeeds");
-        CHECK_EQ(storeLayout(fs.contents(root+"/STORE")),uint16_t(2),"promoted");
+        CHECK(storeUnlimited(fs.contents(root+"/STORE")),"promoted");
         REQUIRE(closeEngine()==FLATSQL_OK,"close promoted");
     }
 }
@@ -666,7 +667,7 @@ FLATSQL_TEST(t_unlimited_promotion_interrupted_twice) {
                     REQUIRE(openEngine(root)==FLATSQL_OK,"open after the second power loss");
                 }
                 REQUIRE(registerType(type)==FLATSQL_OK,"complete unlimited registration");
-                CHECK_EQ(storeLayout(fs.contents(root+"/STORE")),uint16_t(2),"layout 2");
+                CHECK(storeUnlimited(fs.contents(root+"/STORE")),"unlimited");
                 CHECK(!fs.exists(root+"/STORE.unlimited"),"no intent left");
                 requireEightRecords("all acknowledged records after two power losses");
                 REQUIRE(closeEngine()==FLATSQL_OK,"close");

@@ -248,9 +248,16 @@ struct Config {
 int32_t parseConfig(const uint8_t* p, size_t n, Config* c, std::string* err);
 
 // ---- markers (§2.2) ---------------------------------------------------------------------
+// STORE's layout (docs: FORMAT.md section 1). 1: bounded relations only. 2: some
+// relation is unlimited. 3: a feed's batch ids can have gaps, which an engine
+// of 3.12.23 or older reports as corrupt; whether a relation is unlimited is
+// then a flag (u32 at 44).
+constexpr uint16_t kStoreLayout = 3;
+constexpr uint32_t kStoreUnlimited = 1;
 struct Markers {
     bool storePresent = false, storeValid = false, migratedPresent = false, migratedValid = false;
     uint16_t format = 0, layout = 0, migratedFormat = 0;
+    bool unlimited = false;  // layout 2, or layout 3 with kStoreUnlimited
     uint8_t uuid[16] = {}, migratedUuid[16] = {};
     int64_t createdMs = 0, writtenMs = 0;
     uint64_t gseqFloor = 0;

@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.12.24
+
+- A store opened by this release moves to store layout 3 and cannot go back
+  to 3.12.23 or older (stack issue 1378).
+  - 3.12.23 removes unused batches from a feed. Engines of 3.12.22 or older
+    then report that feed as corrupt, and nothing in the store told them to
+    stay away: the note below that the store format is unchanged was wrong in
+    that respect. Do not use 3.12.23.
+  - STORE is raised to layout 3 before the first feed opens, so an older
+    engine refuses the store instead.
+  - `flatsql_capabilities()` bit 1 advertises layout 3. Unlimited relations
+    are a flag in STORE from now on; their behavior is unchanged.
+
 ## 3.12.23
 
 - A batch leaves a feed's dictionary when its last record goes (stack issue
