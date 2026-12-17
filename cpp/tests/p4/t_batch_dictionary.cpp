@@ -10,7 +10,8 @@
 // the checkpoint must hold the live batches only, no batch id may be given out
 // twice, and every record must answer with its own batch, before and after a
 // reopen, a compaction and a rebuild from the stream. A file of 3.12.22 (the
-// retired batches put back in its table) must be cleaned when it opens.
+// retired batches put back in its table) must be cleaned when it opens, and its
+// STORE raised to layout 3 first: that engine would call the cleaned file corrupt.
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -165,10 +166,19 @@ FLATSQL_TEST(t_batch_dictionary) {
                                   nullptr, nullptr, nullptr), SQLITE_OK, "put the retired batches back");
             sqlite3_close(db);
             CHECK_EQ(one(index, "SELECT count(*) FROM batch"), high, "the old table");
+            std::vector<uint8_t> store;
+            REQUIRE(fp::ioReadAll(root + "/STORE", &store) == FLATSQL_OK && store.size() == 64 && store[6] == 3 && store[44] == 0,
+                    "a bounded store of layout 3");
+            store[6] = 2;
+            fp::st32(store.data() + 56, flatsql::ps::crc32c(store.data(), 56));
+            REQUIRE(fp::ioWriteNew(root + "/STORE", store.data(), store.size()) == FLATSQL_OK, "an unlimited store of layout 2");
         }
         if (pass == 2)
             for (const char* suffix : {"", "-wal", "-shm"}) std::filesystem::remove(index + suffix);
         REQUIRE(open(root, 0), how);
+        std::vector<uint8_t> marker;
+        REQUIRE(fp::ioReadAll(root + "/STORE", &marker) == FLATSQL_OK && marker.size() == 64, how + ": STORE");
+        CHECK(marker[6] == 3 && marker[44] == (pass == 0 ? 0 : 1), how + ": layout 3, unlimited relations as before");
         checkFeed(how, live());
         rounds(20);
         checkFeed(how + ", then written to", live());

@@ -46,8 +46,8 @@ needs.
 
 ```
 <data>/fsql5/
-  STORE                    64 B, magic FSQ4, format 5, layout 1 or 2 (format 4 => P4_E_FORMAT)
-  STORE.unlimited          synced layout-2 promotion intent, removed after recovery
+  STORE                    64 B, magic FSQ4, format 5, layout 1 to 3 (format 4 => P4_E_FORMAT)
+  STORE.unlimited          synced promotion intent (layout 3, or 2 from 3.12.23 and older), removed after recovery
   T/<TYPE>.spec            registered spec TLV (unchanged)
   T/<TYPE>.idx             type index: CACHE (feed and token registries, rebuilt from the streams)
   T/<TYPE>.fts             full text: CACHE (unchanged)
@@ -88,6 +88,14 @@ readers. The layout guard precedes every unlimited type spec. Type specs use a
 CRC-protected `.spec.intent` for recoverable replacement. Type-spec tag 13
 value 1 selects unlimited visibility; tag 10 zero retains its historical
 default. File naming and generations are unchanged (`docs/STORE-FORMAT-4.md` §1, §5).
+
+Layout 3 (3.12.24) says that a feed's batch ids can have gaps: a batch leaves
+the dictionary with its last instance. An engine of 3.12.22 or older reports
+such a feed as corrupt, so it must refuse the store instead. An open raises
+STORE to layout 3 before it opens the first feed, and there is no way back.
+Whether a relation is unlimited is then bit 0 of the u32 at offset 44 (layout 2
+always means yes, layout 1 no). `flatsql_capabilities()` bit 1 advertises
+layout 3.
 
 ## 2. The stream
 

@@ -223,8 +223,8 @@ void randomUuid(uint8_t out[16]) {
     out[8] = uint8_t((out[8] & 0x3f) | 0x80);
 }
 
-int32_t recoverUnlimitedPromotion(Engine* e, std::vector<uint8_t>* store,
-                                 const std::vector<uint8_t>& migrated) {
+int32_t recoverPromotion(Engine* e, std::vector<uint8_t>* store,
+                         const std::vector<uint8_t>& migrated) {
     const auto intentPath = pathJoin(e->cfg.root, "STORE.unlimited");
     if (!ioExists(intentPath)) return FLATSQL_OK;
     std::vector<uint8_t> intent;
@@ -232,24 +232,24 @@ int32_t recoverUnlimitedPromotion(Engine* e, std::vector<uint8_t>* store,
     Markers pending, existing;
     decodeMarkers(intent.data(), intent.size(), migrated.data(), migrated.size(), &pending);
     decodeMarkers(store->data(), store->size(), migrated.data(), migrated.size(), &existing);
-    const bool valid = pending.storeValid && pending.layout == 2 && pending.format == 5 &&
+    const bool valid = pending.storeValid && pending.layout >= 2 && pending.layout <= kStoreLayout && pending.format == 5 &&
         pending.migratedValid && pending.migratedFormat == 5 &&
         std::memcmp(pending.uuid, pending.migratedUuid, 16) == 0;
     if (!valid) {
         // An incomplete intent cannot precede a STORE overwrite. Discard it
         // only when the original activated marker is intact.
-        if (!existing.storeValid || !existing.migratedValid || existing.layout > 2 ||
+        if (!existing.storeValid || !existing.migratedValid || existing.layout > kStoreLayout ||
             existing.format != 5 || existing.migratedFormat != 5 ||
             std::memcmp(existing.uuid, existing.migratedUuid, 16) != 0) return FLATSQL_E_FORMAT;
         return ioUnlink(intentPath);
     }
-    if (existing.storeValid && (existing.layout > 2 || existing.format != 5 ||
+    if (existing.storeValid && (existing.layout > kStoreLayout || existing.format != 5 ||
         existing.gseqFloor != pending.gseqFloor || std::memcmp(existing.uuid, pending.uuid, 16) != 0))
         return FLATSQL_E_FORMAT;
     const int32_t rc = ioWriteNew(pathJoin(e->cfg.root, "STORE"), intent.data(), intent.size());
     if (rc != FLATSQL_OK) return rc;
     *store = std::move(intent);
-    std::fprintf(stderr, "FlatSQL: recovered interrupted layout-2 promotion; type registrations are restored from their persisted specs\n");
+    std::fprintf(stderr, "FlatSQL: recovered an interrupted layout promotion; type registrations are restored from their persisted specs\n");
     return ioUnlink(intentPath);
 }
 
@@ -259,7 +259,7 @@ int32_t readMarkers(Engine* e, Markers* m) {
     const bool hs = ioExists(sp), hm = ioExists(mp);
     if (hs && ioReadAll(sp, &s) != FLATSQL_OK) return FLATSQL_E_IO;
     if (hm && ioReadAll(mp, &g) != FLATSQL_OK) return FLATSQL_E_IO;
-    const int32_t recovered = recoverUnlimitedPromotion(e, &s, g);
+    const int32_t recovered = recoverPromotion(e, &s, g);
     if (recovered != FLATSQL_OK) return recovered;
     *m = Markers();
     decodeMarkers(s.empty() ? nullptr : s.data(), s.size(), hm ? g.data() : nullptr, g.size(), m);
@@ -278,7 +278,7 @@ int32_t writeMarkers(Engine* e, const uint8_t uuid[16], uint64_t floor, uint32_t
     }
     uint8_t st[64];
     encodeStore(st, uuid, createdMs, floor, from);
-    if (e->unlimitedRelations) { st16(st + 6, 2); st32(st + 56, ps::crc32c(st, 56)); }
+    if (e->unlimitedRelations) { st32(st + 44, kStoreUnlimited); st32(st + 56, ps::crc32c(st, 56)); }
     return ioWriteNew(pathJoin(e->cfg.root, "STORE"), st, sizeof st);
 }
 
@@ -287,16 +287,21 @@ bool markersActivated(const Markers& m) {
            m.migratedFormat == 5;
 }
 
-int32_t promoteUnlimitedStore(Engine* e, std::string* err) {
-    if (!e->markers.storeValid || e->markers.layout >= 2) return FLATSQL_OK;
+// Raises STORE to this engine's layout, before any feed file is opened. With
+// unlimited it also sets that flag, before the first unlimited spec; a flag
+// once set stays.
+int32_t promoteStore(Engine* e, bool unlimited, std::string* err) {
+    unlimited = unlimited || e->markers.unlimited;
+    if (!e->markers.storeValid || (e->markers.layout == kStoreLayout && e->markers.unlimited == unlimited)) return FLATSQL_OK;
     std::vector<uint8_t> marker, original;
     const auto path = pathJoin(e->cfg.root, "STORE");
     if (ioReadAll(path, &marker) != FLATSQL_OK || marker.size() != 64) {
-        *err = "unlimited relation guard could not read the STORE marker";
+        *err = "layout promotion could not read the STORE marker";
         return FLATSQL_E_IO;
     }
     original = marker;
-    st16(marker.data() + 6, 2);
+    st16(marker.data() + 6, kStoreLayout);
+    st32(marker.data() + 44, unlimited ? kStoreUnlimited : 0);
     st32(marker.data() + 56, ps::crc32c(marker.data(), 56));
     // The synced intent retains the complete marker across a torn overwrite.
     // It precedes STORE and every unlimited type spec; recovery is idempotent.
@@ -305,23 +310,24 @@ int32_t promoteUnlimitedStore(Engine* e, std::string* err) {
     if (rc != FLATSQL_OK) {
         // An incomplete intent is discarded at open beside the intact STORE.
         ioUnlinkDurable(intent);
-        *err = "unlimited relation intent write failed";
+        *err = "layout promotion intent write failed";
         return rc;
     }
     rc = ioWriteNew(path, marker.data(), marker.size());
     if (rc != FLATSQL_OK) {
         // The truncating overwrite failed (EIO, a full device). A returned
-        // error must not take effect at the next open: put the layout-1
+        // error must not take effect at the next open: put the former
         // marker back, then drop the intent. When STORE cannot be restored,
         // the intent is the store's only complete marker: it stays, and the
         // next open completes the promotion (and logs it).
-        *err = "unlimited relation guard write failed";
+        *err = "layout promotion write failed";
         const bool restored = ioWriteNew(path, original.data(), original.size()) == FLATSQL_OK;
         if (!restored || ioUnlinkDurable(intent) != FLATSQL_OK)
             *err += "; the promotion was not withdrawn: the next open completes it from STORE.unlimited";
         return rc;
     }
-    e->markers.layout = 2;
+    e->markers.layout = kStoreLayout;
+    e->markers.unlimited = unlimited;
     return ioUnlink(intent);
 }
 
@@ -621,10 +627,10 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
     if (rc != FLATSQL_OK) { *err = "markers: read failed"; return rc; }
     const bool converting = e->cfg.createMode == 3;
     const uint16_t requiredFormat = converting ? 4 : 5;
-    const uint16_t maxLayout = converting ? 1 : 2;
+    const uint16_t maxLayout = converting ? 1 : kStoreLayout;
     if (m.storeValid && (m.format != requiredFormat || m.layout > maxLayout)) {
         *err = converting ? "STORE requires format 4 and layout 1"
-                          : "STORE has an unsupported format or layout (requires format 5, layout 1 or 2)";
+                          : "STORE has an unsupported format or layout (requires format 5, layout 1 to 3)";
         return FLATSQL_E_FORMAT;
     }
     if (m.migratedValid && m.migratedFormat != requiredFormat) {
@@ -682,6 +688,8 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
     e->cfg.gseqFloor = floor;
     rc = mailboxInit(e, err);
     if (rc != FLATSQL_OK) return rc;
+    // Before a feed opens: its open drops the batches no instance holds.
+    if (!converting && (rc = promoteStore(e, false, err)) != FLATSQL_OK) return rc;
     // Types: the catalog, then each type's spec; the type index and the feeds
     // tail of the types that have them.
     for (const std::string& name : names) {
@@ -695,8 +703,8 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
         } else {
             rc = recoverSpec(sp, &fb);
             if (rc != FLATSQL_OK || !specFromFile(fb, &tlv)) {
-                if (m.layout < 2) continue;  // The host restores bounded registrations.
-                *err = sp + ": registered type spec is unreadable or corrupt; restore the spec from a valid backup before reopening layout 2";
+                if (!m.unlimited) continue;  // The host restores bounded registrations.
+                *err = sp + ": registered type spec is unreadable or corrupt; restore the spec from a valid backup before reopening this store";
                 return rc != FLATSQL_OK ? rc : FLATSQL_E_CORRUPT;
             }
         }
@@ -710,12 +718,12 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
                 !ioExists(pathJoin(pathJoin(e->cfg.root, "T"), name + ".idx")) &&
                 !ioExists(pathJoin(pathJoin(e->cfg.root, "P"), name))) continue;
             if (converting) { *err = "conversion: invalid spec " + name + ": " + e2; return FLATSQL_E_FORMAT; }
-            if (m.layout < 2) continue;
-            *err = sp + ": invalid registered spec; restore the spec from a valid backup before reopening layout 2";
+            if (!m.unlimited) continue;
+            *err = sp + ": invalid registered spec; restore the spec from a valid backup before reopening this store";
             return FLATSQL_E_CORRUPT;
         }
         if (!spec->a18Bound) {
-            if (!converting && (rc = promoteUnlimitedStore(e, err)) != FLATSQL_OK) return rc;
+            if (!converting && (rc = promoteStore(e, true, err)) != FLATSQL_OK) return rc;
             e->unlimitedRelations = true;
         }
         auto t = std::make_unique<Type>();
@@ -771,7 +779,7 @@ int32_t engineRegisterType(Engine* e, const uint8_t* p, size_t n, std::string* e
         if (validateOnly) return FLATSQL_OK;
         // Validate the registration before publishing its irreversible guard.
         if (!spec->a18Bound) {
-            if ((rc = promoteUnlimitedStore(e, err)) != FLATSQL_OK) return rc;
+            if ((rc = promoteStore(e, true, err)) != FLATSQL_OK) return rc;
             e->unlimitedRelations = true;
         }
         const std::vector<uint8_t> fb = specFileBytes(spec->bytes);
@@ -802,7 +810,7 @@ int32_t engineRegisterType(Engine* e, const uint8_t* p, size_t n, std::string* e
         return status;
     };
     if (!spec->a18Bound) {
-        if ((rc = promoteUnlimitedStore(e, err)) != FLATSQL_OK) return fail(rc);
+        if ((rc = promoteStore(e, true, err)) != FLATSQL_OK) return fail(rc);
         e->unlimitedRelations = true;
     }
     const std::vector<uint8_t> fb = specFileBytes(spec->bytes);
