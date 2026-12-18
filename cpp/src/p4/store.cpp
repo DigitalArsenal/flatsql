@@ -232,18 +232,18 @@ int32_t recoverPromotion(Engine* e, std::vector<uint8_t>* store,
     Markers pending, existing;
     decodeMarkers(intent.data(), intent.size(), migrated.data(), migrated.size(), &pending);
     decodeMarkers(store->data(), store->size(), migrated.data(), migrated.size(), &existing);
-    const bool valid = pending.storeValid && pending.layout >= 2 && pending.layout <= kStoreLayout && pending.format == 5 &&
+    const bool valid = pending.storeValid && pending.layout >= 1 && pending.layout <= kStoreLayoutRead && pending.format == 5 &&
         pending.migratedValid && pending.migratedFormat == 5 &&
         std::memcmp(pending.uuid, pending.migratedUuid, 16) == 0;
     if (!valid) {
         // An incomplete intent cannot precede a STORE overwrite. Discard it
         // only when the original activated marker is intact.
-        if (!existing.storeValid || !existing.migratedValid || existing.layout > kStoreLayout ||
+        if (!existing.storeValid || !existing.migratedValid || existing.layout > kStoreLayoutRead ||
             existing.format != 5 || existing.migratedFormat != 5 ||
             std::memcmp(existing.uuid, existing.migratedUuid, 16) != 0) return FLATSQL_E_FORMAT;
         return ioUnlink(intentPath);
     }
-    if (existing.storeValid && (existing.layout > kStoreLayout || existing.format != 5 ||
+    if (existing.storeValid && (existing.layout > kStoreLayoutRead || existing.format != 5 ||
         existing.gseqFloor != pending.gseqFloor || std::memcmp(existing.uuid, pending.uuid, 16) != 0))
         return FLATSQL_E_FORMAT;
     const int32_t rc = ioWriteNew(pathJoin(e->cfg.root, "STORE"), intent.data(), intent.size());
@@ -278,7 +278,7 @@ int32_t writeMarkers(Engine* e, const uint8_t uuid[16], uint64_t floor, uint32_t
     }
     uint8_t st[64];
     encodeStore(st, uuid, createdMs, floor, from);
-    if (e->unlimitedRelations) { st32(st + 44, kStoreUnlimited); st32(st + 56, ps::crc32c(st, 56)); }
+    if (e->unlimitedRelations) { st16(st + 6, 2); st32(st + 56, ps::crc32c(st, 56)); }
     return ioWriteNew(pathJoin(e->cfg.root, "STORE"), st, sizeof st);
 }
 
@@ -287,12 +287,9 @@ bool markersActivated(const Markers& m) {
            m.migratedFormat == 5;
 }
 
-// Raises STORE to this engine's layout, before any feed file is opened. With
-// unlimited it also sets that flag, before the first unlimited spec; a flag
-// once set stays.
-int32_t promoteStore(Engine* e, bool unlimited, std::string* err) {
-    unlimited = unlimited || e->markers.unlimited;
-    if (!e->markers.storeValid || (e->markers.layout == kStoreLayout && e->markers.unlimited == unlimited)) return FLATSQL_OK;
+// Writes STORE's layout (and, at layout 3, the unlimited flag) through a
+// synced intent, so a torn overwrite completes at the next open.
+int32_t writeStoreLayout(Engine* e, uint16_t layout, bool unlimited, std::string* err) {
     std::vector<uint8_t> marker, original;
     const auto path = pathJoin(e->cfg.root, "STORE");
     if (ioReadAll(path, &marker) != FLATSQL_OK || marker.size() != 64) {
@@ -300,8 +297,8 @@ int32_t promoteStore(Engine* e, bool unlimited, std::string* err) {
         return FLATSQL_E_IO;
     }
     original = marker;
-    st16(marker.data() + 6, kStoreLayout);
-    st32(marker.data() + 44, unlimited ? kStoreUnlimited : 0);
+    st16(marker.data() + 6, layout);
+    st32(marker.data() + 44, layout == 3 && unlimited ? kStoreUnlimited : 0);
     st32(marker.data() + 56, ps::crc32c(marker.data(), 56));
     // The synced intent retains the complete marker across a torn overwrite.
     // It precedes STORE and every unlimited type spec; recovery is idempotent.
@@ -326,9 +323,33 @@ int32_t promoteStore(Engine* e, bool unlimited, std::string* err) {
             *err += "; the promotion was not withdrawn: the next open completes it from STORE.unlimited";
         return rc;
     }
-    e->markers.layout = kStoreLayout;
+    e->markers.layout = layout;
     e->markers.unlimited = unlimited;
     return ioUnlink(intent);
+}
+
+// Raises STORE to layout 2 before the first unlimited spec; a store once
+// unlimited stays so. A layout-3 store keeps its layout (with the flag) until
+// its open lowers it.
+int32_t promoteStore(Engine* e, bool unlimited, std::string* err) {
+    unlimited = unlimited || e->markers.unlimited;
+    if (!e->markers.storeValid) return FLATSQL_OK;
+    const uint16_t layout = e->markers.layout == 3 ? 3 : unlimited ? 2 : e->markers.layout;
+    if (layout == e->markers.layout && unlimited == e->markers.unlimited) return FLATSQL_OK;
+    return writeStoreLayout(e, layout, unlimited, err);
+}
+
+// A layout-3 store (3.12.24) back to 1 or 2, after every feed opened: each
+// open filled its feed's batch ids. A quarantined feed keeps the store at 3.
+int32_t lowerStore(Engine* e, std::string* err) {
+    if (!e->markers.storeValid || e->markers.layout != 3) return FLATSQL_OK;
+    for (const auto& t : e->types)
+        for (const auto& f : t->feeds)
+            if (f->quarantined) {
+                std::fprintf(stderr, "FlatSQL: STORE stays at layout 3: feed %s is quarantined\n", f->path.c_str());
+                return FLATSQL_OK;
+            }
+    return writeStoreLayout(e, e->markers.unlimited ? 2 : 1, e->markers.unlimited, err);
 }
 
 // The type index opened (made when absent), then every feed it names, before
@@ -627,7 +648,7 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
     if (rc != FLATSQL_OK) { *err = "markers: read failed"; return rc; }
     const bool converting = e->cfg.createMode == 3;
     const uint16_t requiredFormat = converting ? 4 : 5;
-    const uint16_t maxLayout = converting ? 1 : kStoreLayout;
+    const uint16_t maxLayout = converting ? 1 : kStoreLayoutRead;
     if (m.storeValid && (m.format != requiredFormat || m.layout > maxLayout)) {
         *err = converting ? "STORE requires format 4 and layout 1"
                           : "STORE has an unsupported format or layout (requires format 5, layout 1 to 3)";
@@ -688,8 +709,6 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
     e->cfg.gseqFloor = floor;
     rc = mailboxInit(e, err);
     if (rc != FLATSQL_OK) return rc;
-    // Before a feed opens: its open drops the batches no instance holds.
-    if (!converting && (rc = promoteStore(e, false, err)) != FLATSQL_OK) return rc;
     // Types: the catalog, then each type's spec; the type index and the feeds
     // tail of the types that have them.
     for (const std::string& name : names) {
@@ -732,6 +751,7 @@ int32_t engineInit(Engine* e, const uint8_t* cfgBytes, size_t n, std::string* er
         e->typeByName[name] = t.get();
         e->types.push_back(std::move(t));
     }
+    if (!converting && (rc = lowerStore(e, err)) != FLATSQL_OK) return rc;
     if (converting) {
         uint64_t feeds=0;
         for(const auto& t:e->types) for(const auto& f:t->feeds) if(f->created) ++feeds;

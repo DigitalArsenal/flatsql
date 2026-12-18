@@ -107,7 +107,7 @@ std::set<uint32_t> heldBatches(const std::map<InstId,InstCount>& instances) {
     for(const auto& x:instances) if(x.second.n) held.insert(held.end(),x.first.first);
     return held;
 }
-int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,SegmentData* out,const std::set<uint32_t>* batches=nullptr) {
+int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,SegmentData* out,const std::set<uint32_t>* batches=nullptr,uint32_t* batchTop=nullptr) {
     std::vector<uint64_t> storage; uint32_t n=0;
     int32_t rc=frame(stream,desc.offset,&storage,&n); if(rc!=FLATSQL_OK || n!=desc.length) return FLATSQL_E_CORRUPT;
     const auto* p=reinterpret_cast<const uint8_t*>(storage.data());
@@ -119,6 +119,7 @@ int32_t readSegment(Feed* f,Stream* stream,const CheckpointSegment& desc,Segment
     size_t left=0;
     if(s->ENTRIES()) for(const auto* e:*s->ENTRIES()) {
         if(!e->ID()) return FLATSQL_E_CORRUPT;
+        if(batchTop && e->KIND()==fmbDictKind_BATCH) *batchTop=std::max(*batchTop,e->ID());
         if(batches && e->KIND()==fmbDictKind_BATCH && !batches->count(e->ID())) { left++; continue; }
         auto d=entry(e); out->dictionary[{d.kind,d.id}]=std::move(d);
     }
@@ -274,7 +275,9 @@ int32_t snapshot(Feed* f,Conn* c,Stream* stream,uint64_t previous,const Checkpoi
         state->typeSeqHigh=uint64_t(f->type->nextSeq-1);
         for(size_t i=0;i<f->type->toks.size();i++) { const auto& t=f->type->toks[i]; state->dictionary[{0,uint32_t(i+1)}]={0,uint32_t(i+1),{t.token,t.peer}}; }
     }
-    const char* dict[]={"SELECT id,producer,peer FROM node ORDER BY id","SELECT id,batch,ppeer,pkey FROM batch ORDER BY id","SELECT id,ckey FROM ckey ORDER BY id","SELECT id,url FROM url ORDER BY id","SELECT id,k FROM okey ORDER BY id"};
+    const char* dict[]={"SELECT id,producer,peer FROM node ORDER BY id","SELECT id,batch,ppeer,pkey FROM batch WHERE " P4_BATCH_LIVE " OR id=(SELECT max(id) FROM batch) ORDER BY id","SELECT id,ckey FROM ckey ORDER BY id","SELECT id,url FROM url ORDER BY id","SELECT id,k FROM okey ORDER BY id"};
+    // Placeholders stay out, but for the highest id: an engine of 3.12.22 or
+    // older gives out the id after the highest it read here.
     for(uint8_t kind=1;kind<=5;kind++) {
         auto* q=c->sql(dict[kind-1]); if(!q) return FLATSQL_E_IO; int rc;
         while((rc=sqlite3_step(q))==SQLITE_ROW) {
@@ -584,7 +587,7 @@ int32_t checkpointReadAt(Feed* f,Stream* stream,uint64_t offset,CheckpointState*
     for(const bool dictionary:{false,true}) {
         for(const auto& d:out.segments) {
             if(d.kind>=kFsgSeq || (d.kind==0)!=dictionary) continue;
-            SegmentData part; if(readSegment(f,stream,d,&part,&held)!=FLATSQL_OK) return fail(); merge(&data,part);
+            SegmentData part; if(readSegment(f,stream,d,&part,&held,&out.batchTop)!=FLATSQL_OK) return fail(); merge(&data,part);
         }
         if(!dictionary) held=heldBatches(data.instances);
     }
@@ -660,7 +663,11 @@ int32_t checkpointPrepare(Feed* f,Conn* c,Stream* stream,uint64_t previous,uint6
             made[desc.offset]=std::move(part); out.segments.push_back(desc);
         }
     }
-    const std::set<uint32_t> held=heldBatches(out.instances);
+    // A merge keeps the held batches and the file's highest id (the snapshot's
+    // highest entry, a placeholder or not): an engine of 3.12.22 or older gives
+    // out the id after the highest a checkpoint names.
+    std::set<uint32_t> held=heldBatches(out.instances);
+    for(auto it=out.dictionary.rbegin();it!=out.dictionary.rend();++it) if(it->first.first==2) { held.insert(it->first.second); out.batchTop=it->first.second; break; }
     for(uint8_t kind=0;kind<=kFsgMaxKind;kind++) if(deltas[kind].size(kind)) {
         // Recovery accepts frames up to 128 MiB. A fresh whole-feed row
         // order can exceed that bound; write independently sorted runs.

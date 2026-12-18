@@ -301,7 +301,7 @@ void encodeStore(uint8_t out[64], const uint8_t uuid[16], int64_t createdMs, uin
     std::memset(out, 0, 64);
     st32(out, 0x34515346u);  // "FSQ4"
     st16(out + 4, 5);
-    st16(out + 6, kStoreLayout);
+    st16(out + 6, 1);
     std::memcpy(out + 8, uuid, 16);
     st64(out + 24, uint64_t(createdMs));
     st64(out + 32, floor);
@@ -466,8 +466,12 @@ const char* stmtSql(StmtId id) {
                    " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)";
         case S_INST_DEL: return "DELETE FROM inst WHERE b=?1 AND c=?2";
         case S_BATCH_HELD: return "SELECT 1 FROM inst WHERE b=?1 LIMIT 1";
-        case S_BATCH_IN: return "SELECT 1 FROM batch WHERE id=?1";
-        case S_BATCH_DEL: return "DELETE FROM batch WHERE id=?1";
+        case S_BATCH_IN: return "SELECT 1 FROM batch WHERE id=?1 AND " P4_BATCH_LIVE;
+        case S_BATCH_GONE: return "UPDATE batch SET batch='',ppeer=char(1),pkey='' WHERE id=?1";
+        // The ids between the file's highest and ?1 (batches that went) as placeholders.
+        case S_BATCH_FILL:
+            return "WITH RECURSIVE n(i) AS (SELECT coalesce((SELECT max(id) FROM batch),0)+1 UNION ALL SELECT i+1 FROM n WHERE i+1<?1) "
+                   "INSERT INTO batch(id,batch,ppeer,pkey) SELECT i,'',char(1),'' FROM n WHERE i<?1";
         // r_c holds the CID's first 8 bytes (cp): the whole CID is matched in the row
         case S_R_CID: return "SELECT seq FROM r INDEXED BY r_c WHERE cp=substr(?1, 1, 8) AND cid=?1 AND m=1 LIMIT 1";
         case S_R_CIDSCAN: return "SELECT seq FROM r WHERE cid=?1 LIMIT 1";

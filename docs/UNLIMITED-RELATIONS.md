@@ -21,9 +21,9 @@ Supplied reflection schemas without SQL columns remain ingest-only. The engine
 logs the hidden relation and its reason; other relations and statements work.
 Execution row, byte, result, deadline, and heap limits remain in force.
 
-The first unlimited registration marks STORE unlimited before writing its
-specification (layout 3 with a flag; layout 2 until 3.12.23). The stream format
-remains 5. Layout-1-only engines refuse that store, and a supporting engine rejects a registration that changes an unlimited
+The first unlimited registration promotes STORE to layout 2 before writing its
+specification. The stream format remains 5. Layout-1-only engines refuse that
+store, and a supporting engine rejects a registration that changes an unlimited
 relation back to a bounded relation. Activation of a migration target preserves
 the layout requirement. Promotion first syncs the complete new marker in
 `STORE.unlimited`, then writes and syncs STORE, then removes the intent. Open
@@ -31,15 +31,15 @@ automatically completes a valid intent whose UUID matches MIGRATED. A torn
 intent is discarded only beside an intact activated marker pair. UUID and
 sequence-floor conflicts fail explicitly. No unlimited specification precedes
 the durable layout guard. When the STORE overwrite fails (an I/O error, a full
-device), the former marker is written back and the intent removed, so the
+device), the layout-1 marker is written back and the intent removed, so the
 failed registration does not take effect at the next open; only when STORE
 cannot be restored does the intent stay, and the next open completes the
 promotion. An intent a failed operation withdraws is removed durably.
 
 Type-spec replacement syncs a complete CRC-protected `.spec.intent` before
 overwriting `.spec`. Open completes a valid intent and discards an incomplete
-intent only beside a valid prior spec. A bounded store skips a corrupt spec so the
-host can restore its bounded registration. An unlimited store refuses a corrupt spec;
+intent only beside a valid prior spec. Layout 1 skips a corrupt spec so the
+host can restore its bounded registration. Layout 2 refuses a corrupt spec;
 it cannot hide an unlimited relation from the bounded-downgrade check. This
 guard covers normal registration and interrupted writes, not manual file edits.
 

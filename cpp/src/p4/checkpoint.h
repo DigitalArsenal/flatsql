@@ -37,6 +37,10 @@ struct CheckpointState {
     std::map<uint32_t,TokCount> tokens;
     std::set<uint64_t> tombstones;
     std::vector<CheckpointSegment> segments;
+    // The highest batch id its dictionary segments name, kept or not: an
+    // engine of 3.12.22 or older gives out the next one, so a feed's batch
+    // ids must be dense up to it.
+    uint32_t batchTop=0;
     // Row-order segments' pairs whose rows were removed since this process
     // saw the segment, by segment offset (in memory only: after a restart
     // the count starts again; a rewrite drops every dead pair it finds).

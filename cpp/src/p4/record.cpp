@@ -689,6 +689,20 @@ uint32_t internBatch(DictTxn& dt, Feed* f, Conn* c, const RowR& x, int* rc) {
         if (own != d.batchId.end()) return own->second;
     }
     const uint32_t id = dt.batch0 + uint32_t(d.batch.size() + 1);
+    // Ids stay dense for an older engine: the ones that went above the file's
+    // highest row (a file of 3.12.23 or 3.12.24) get placeholders first.
+    q = c->get(S_BATCH_FILL);
+    if (!q) {
+        *rc = SQLITE_ERROR;
+        return 0;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    int filled = sqlite3_step(q);
+    sqlite3_reset(q);
+    if (filled != SQLITE_DONE) {
+        *rc = filled;
+        return 0;
+    }
     q = c->get(S_BATCH_INS);
     if (!q) {
         *rc = SQLITE_ERROR;
