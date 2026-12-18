@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.12.25
+
+- A store this release writes opens in 3.12.22 and older again, so a node can
+  go back to an earlier release (stack issue 1378). 3.12.23 and 3.12.24 broke
+  that; do not use them.
+  - A batch whose last record goes keeps its row and id as a placeholder,
+    with no name, instead of leaving gaps in the feed's batch ids. The engine
+    keeps no placeholder in memory, so its memory stays as small as in
+    3.12.23. A checkpoint names only the live batches and the highest id.
+  - A store of 3.12.24 (layout 3) is filled when it opens and lowered to
+    layout 1 or 2. A store of 3.12.23 (gaps, layout 1 or 2) is filled when it
+    opens.
+  - Each placeholder costs a small row in the feed's table and an entry in a
+    rewritten stream, so these still grow with every batch a feed ever
+    stored, as they did up to 3.12.22, only smaller.
+
 ## 3.12.24
 
 - A store opened by this release moves to store layout 3 and cannot go back

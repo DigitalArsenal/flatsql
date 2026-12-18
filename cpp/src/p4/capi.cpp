@@ -23,7 +23,7 @@ const std::string& lastError() { return gLastError; }
 
 extern "C" {
 
-FLATSQL_EXPORT("flatsql_capabilities") int32_t flatsql_capabilities(void) { return 1 | 2; }  // unlimited relations, store layout 3
+FLATSQL_EXPORT("flatsql_capabilities") int32_t flatsql_capabilities(void) { return 1 | 2; }  // unlimited relations; opens a layout-3 store (and lowers it)
 
 int32_t p4_cid_parse(const char* text,uint32_t length,uint8_t out[36]) {
     out[0]=1; out[1]=0x55; out[2]=0x12; out[3]=0x20;

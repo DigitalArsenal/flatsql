@@ -46,8 +46,8 @@ needs.
 
 ```
 <data>/fsql5/
-  STORE                    64 B, magic FSQ4, format 5, layout 1 to 3 (format 4 => P4_E_FORMAT)
-  STORE.unlimited          synced promotion intent (layout 3, or 2 from 3.12.23 and older), removed after recovery
+  STORE                    64 B, magic FSQ4, format 5, layout 1 or 2; 3 is read and lowered (format 4 => P4_E_FORMAT)
+  STORE.unlimited          synced intent of a layout change, removed after recovery
   T/<TYPE>.spec            registered spec TLV (unchanged)
   T/<TYPE>.idx             type index: CACHE (feed and token registries, rebuilt from the streams)
   T/<TYPE>.fts             full text: CACHE (unchanged)
@@ -89,13 +89,21 @@ CRC-protected `.spec.intent` for recoverable replacement. Type-spec tag 13
 value 1 selects unlimited visibility; tag 10 zero retains its historical
 default. File naming and generations are unchanged (`docs/STORE-FORMAT-4.md` §1, §5).
 
-Layout 3 (3.12.24) says that a feed's batch ids can have gaps: a batch leaves
-the dictionary with its last instance. An engine of 3.12.22 or older reports
-such a feed as corrupt, so it must refuse the store instead. An open raises
-STORE to layout 3 before it opens the first feed, and there is no way back.
-Whether a relation is unlimited is then bit 0 of the u32 at offset 44 (layout 2
-always means yes, layout 1 no). `flatsql_capabilities()` bit 1 advertises
-layout 3.
+Layout 3 was written by 3.12.24 only: a feed's batch ids could have gaps, and
+whether a relation is unlimited was bit 0 of the u32 at offset 44. An engine of
+3.12.22 or older refuses it. From 3.12.25 an open reads it, fills every feed's
+batch ids (below), and then lowers STORE to layout 2 (unlimited) or 1,
+offset 44 zero, through the same synced intent as a promotion. A quarantined
+feed keeps the store at layout 3. `flatsql_capabilities()` bit 1 says the
+engine opens a layout-3 store.
+
+A feed's batch ids are dense from 1, as every engine of format 5 reads them.
+A batch whose last instance goes keeps its row and id as a placeholder (empty
+`batch` and `pkey`, `ppeer` U+0001, which no peer id has); an id is not given
+out again. The engine keeps no placeholder in memory. A checkpoint's
+dictionary leaves placeholders and gone batches out, but names the file's
+highest batch id: an engine of 3.12.22 or older gives out the id after the
+highest its checkpoint or its table names.
 
 ## 2. The stream
 
@@ -261,10 +269,12 @@ file_identifier "$FMB";
 What the vectors cover:
 - `ROWS` and `GROUPS` hold every column of format 4's row `r`.
 - `DICTIONARY` covers `node`, `batch`, `ckey`, `url` and the type's `tok`.
-  A batch goes when its last instance goes, with no entry in the stream: a
-  rebuild drops the batches no instance holds when it ends. Its id is not
-  given out again in the generation (`meta.batchhigh`), and the same batch
-  stored again later gets a new entry and id.
+  A batch goes when its last instance goes, with no entry in the stream: its
+  row stays as a placeholder (section 1), and a rebuild turns the batches no
+  instance holds into placeholders when it ends. Its id is not given out
+  again (`meta.batchhigh` covers the ids 3.12.23 and 3.12.24 dropped), and
+  the same batch stored again later gets a new entry and id. A rewritten
+  stream lists the placeholders, so a replay keeps the ids dense.
   `OBJECT_KEY` entries are written only for sealed rows; their one `TEXT` is
   the key typed as the extractor gives it: `i` + decimal for an integer key,
   `s` + the text for a string key. Other rows' object
@@ -556,7 +566,8 @@ Basis: FlatSQL 3.10.0's replay gate (`REPLAY_CHECKPOINT_PREPARE`, native):
 - When a kind has 4 segments at a level, they merge into one at the next level
   (newest wins; tombstones drop the rows they name).
 - A `DICTIONARY` segment can list a batch that has gone. A reader takes only
-  the batches its `INSTANCES` hold, and a merge leaves the others out.
+  the batches its `INSTANCES` hold, and a merge leaves the others out but for
+  the file's highest batch id, which a checkpoint always names (section 1).
 - `REPLACES` names the inputs, which become dead frames.
 - Row-order segments merge only with neighbors in seq order, and a merge's
   output stays at most 1/8 of the feed's live rows (at least 4,096). The

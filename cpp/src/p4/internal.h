@@ -249,11 +249,18 @@ int32_t parseConfig(const uint8_t* p, size_t n, Config* c, std::string* err);
 
 // ---- markers (§2.2) ---------------------------------------------------------------------
 // STORE's layout (docs: FORMAT.md section 1). 1: bounded relations only. 2: some
-// relation is unlimited. 3: a feed's batch ids can have gaps, which an engine
-// of 3.12.23 or older reports as corrupt; whether a relation is unlimited is
-// then a flag (u32 at 44).
-constexpr uint16_t kStoreLayout = 3;
+// relation is unlimited. 3 (3.12.24 only): a feed's batch ids could have gaps,
+// and whether a relation is unlimited was a flag (u32 at 44). An open lowers a
+// layout-3 store to 1 or 2 once every feed's ids are dense again; this engine
+// writes no layout 3.
+constexpr uint16_t kStoreLayoutRead = 3;
 constexpr uint32_t kStoreUnlimited = 1;
+// A batch whose last instance went keeps its row (and id) as a placeholder:
+// empty texts and this ppeer, which no peer id has. Ids stay dense from 1, as
+// an engine of 3.12.22 or older requires. This engine keeps no placeholder in
+// memory, and a checkpoint lists only the highest one.
+constexpr char kBatchGone[] = "\x01";
+#define P4_BATCH_LIVE "ppeer<>char(1)"
 struct Markers {
     bool storePresent = false, storeValid = false, migratedPresent = false, migratedValid = false;
     uint16_t format = 0, layout = 0, migratedFormat = 0;
@@ -282,7 +289,7 @@ enum StmtId : int {
     // feed file
     S_R_SEQ, S_R_FRAME, S_R_INS, S_R_DEL, S_R_URL, S_R_OFF, S_R_MAXRID, S_META_SET, S_META_GEN,
     S_NODE_INS, S_BATCH_INS, S_CKEY_GET, S_CKEY_INS, S_URL_GET, S_URL_TEXT, S_URL_INS, S_CKEY_TEXT,
-    S_INST_PUT, S_INST_DEL, S_BATCH_HELD, S_BATCH_IN, S_BATCH_DEL, S_R_CID, S_R_CIDSCAN, S_IDENT_GET, S_IDENT_INS, S_TOKC_PUT, S_TOKC_DEL,
+    S_INST_PUT, S_INST_DEL, S_BATCH_HELD, S_BATCH_IN, S_BATCH_GONE, S_BATCH_FILL, S_R_CID, S_R_CIDSCAN, S_IDENT_GET, S_IDENT_INS, S_TOKC_PUT, S_TOKC_DEL,
     S_R_STAGE, S_IDST_INS, S_OKEY_INS,
     S_COUNT
 };
@@ -1055,6 +1062,10 @@ bool dictBatch(Feed* f, Conn* c, uint32_t id, BatchDef* out);
 // Removes the batches no instance holds: of ids (gone gets the removed), or of
 // the whole table when ids is null. In the caller's write transaction.
 int batchPrune(Conn* c, const std::vector<uint32_t>* ids, std::vector<uint32_t>* gone);
+// Gives every id up to the file's highest, or up to `top` when higher, that
+// has no row a placeholder (a file of 3.12.23 or 3.12.24). In the caller's
+// write transaction.
+int batchFill(Conn* c, uint32_t top);
 std::string dictCkey(Conn* c, uint32_t id);  // "" for 0
 std::string dictUrl(Conn* c, uint32_t id);   // "" for 0
 // The seq of a CID in a feed file (0: none): its staged rows (st, pinned before
