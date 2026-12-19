@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.12.26
+
+- A compaction's memory grows with a feed's objects, no longer with its rows
+  (stack issue 3020). Its new checkpoint chose each object's latest row with
+  one sorted query over the whole feed, and SQLite keeps every row it sorts
+  in memory in this build (`SQLITE_TEMP_STORE=3`). A feed of tens of millions
+  of rows therefore failed every compaction with out of memory at the hard
+  heap limit, after the whole rewrite. One pass over the rows now keeps each
+  object's winner so far. The same rows win: the newest epoch, then the
+  lowest CID, then the lowest row id.
+- A failed compaction names the step that failed and why (issue 34), for
+  example `compact <path>: checkpoint: out of memory` or `compact <path>: the
+  row inventory holds N rows, the feed counts M`. It said only
+  `compact <path>` before.
+- The store format is unchanged.
+
 ## 3.12.25
 
 - A store this release writes opens in 3.12.22 and older again, so a node can
