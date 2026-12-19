@@ -859,6 +859,12 @@ void compactWork(Engine* e, Type* t, Internal* in) {
     in->a = f->end;  // the writer's own work, its indexer idle: the end is the mark
     int32_t st = FLATSQL_OK;
     std::string er;
+    // The step that failed, kept for the report (flatsql#34): the first note wins.
+    auto note = [&](const std::string& what) { if (er.empty()) er = what; };
+    auto sqliteText = [](Conn* x) {
+        if (!x || !x->db) return std::string("no connection");
+        return sqlite3_errcode(x->db) == SQLITE_OK ? std::string("no SQLite error") : std::string(sqlite3_errmsg(x->db));
+    };
     // Staged views contain stream offsets. Drain them before changing the
     // generation so every future view uses the remapped SQLite rows.
     st = mergeAll(e, t, &er);
@@ -923,6 +929,7 @@ void compactWork(Engine* e, Type* t, Internal* in) {
                                               FLATSQL_IO_CREATE_PARENTS);
         if (h < 0) {
             st = h == FLATSQL_IO_ERR_NOSPACE ? FLATSQL_E_NOSPACE : FLATSQL_E_IO;
+            note("open of generation " + std::to_string(gen));
         } else {
             next = std::make_shared<Stream>();
             next->path = path;
@@ -935,17 +942,18 @@ void compactWork(Engine* e, Type* t, Internal* in) {
     // their PREVIOUS commit point, making the chain unverifiable.
     int64_t at = 0;
     uint64_t previous = 0;
-    if (st == FLATSQL_OK) st = streamGenesis(f, next.get(), &at);
+    if (st == FLATSQL_OK && (st = streamGenesis(f, next.get(), &at)) != FLATSQL_OK) note("genesis of generation " + std::to_string(gen));
     int r = st == FLATSQL_OK ? c->exec("BEGIN IMMEDIATE") : SQLITE_ERROR;
     sqlite3_stmt* q = r == SQLITE_OK ? c->get(S_R_OFF) : nullptr;
     if (r == SQLITE_OK && !q) r = SQLITE_ERROR;
-    if (st == FLATSQL_OK && r != SQLITE_OK) st = statusOfSqlite(r);
+    if (st == FLATSQL_OK && r != SQLITE_OK) { st = statusOfSqlite(r); note("begin: " + sqliteText(c)); }
     std::vector<int64_t> chunkRows;
     std::string buf;
     bool firstChunk = true, writeEvent = false;
     auto flushBytes = [&]() {
         if (st != FLATSQL_OK || buf.empty()) return;
         st = streamWrite(next.get(), at, reinterpret_cast<const uint8_t*>(buf.data()), buf.size());
+        if (st != FLATSQL_OK) note("write at " + std::to_string(at) + " of generation " + std::to_string(gen));
         if (st == FLATSQL_OK) {
             at += int64_t(buf.size());
             if (!writeEvent) { compactWriteEvent(f, true); writeEvent = true; }
@@ -954,8 +962,8 @@ void compactWork(Engine* e, Type* t, Internal* in) {
     };
     auto flushCommit = [&]() {
         flushBytes();
-        if (st == FLATSQL_OK)
-            st = appendConsolidated(f, c, next.get(), &at, &previous, &er, &chunkRows, firstChunk);
+        if (st == FLATSQL_OK && (st = appendConsolidated(f, c, next.get(), &at, &previous, &er, &chunkRows, firstChunk)) != FLATSQL_OK)
+            note("consolidated metadata of " + std::to_string(chunkRows.size()) + " rows: " + sqliteText(c));
         chunkRows.clear();
         firstChunk = false;
     };
@@ -969,6 +977,8 @@ void compactWork(Engine* e, Type* t, Internal* in) {
         do {
             if (sqlite3_column_int64(rows, 2) != length || frameRows.size() == 65536) {
                 st = FLATSQL_E_CORRUPT;
+                note("the frame at " + std::to_string(oldOffset) + (frameRows.size() == 65536 ? " lists more than 65536 rows"
+                     : " is listed with lengths " + std::to_string(length) + " and " + std::to_string(sqlite3_column_int64(rows, 2))));
                 break;
             }
             frameRows.push_back(sqlite3_column_int64(rows, 1));
@@ -978,13 +988,14 @@ void compactWork(Engine* e, Type* t, Internal* in) {
         if (st != FLATSQL_OK) break;
         if (rowStatus != SQLITE_ROW && rowStatus != SQLITE_DONE) {
             st = statusOfSqlite(rowStatus);
+            note("row inventory: " + sqliteText(inventory.get()));
             break;
         }
         if (chunkRows.size() + frameRows.size() > 65536) flushCommit();
         if (st != FLATSQL_OK) break;
         std::string bytes;
         st = streamRead(old.get(), oldOffset, length, &bytes);
-        if (st != FLATSQL_OK) break;
+        if (st != FLATSQL_OK) { note("read of the frame at " + std::to_string(oldOffset) + " of generation " + std::to_string(old->gen)); break; }
         const int64_t newOffset = at + int64_t(buf.size());
         uint8_t prefix[4];
         st32(prefix, uint32_t(bytes.size()));
@@ -995,13 +1006,16 @@ void compactWork(Engine* e, Type* t, Internal* in) {
             sqlite3_bind_int64(q, 2, newOffset);
             r = sqlite3_step(q);
             sqlite3_reset(q);
-            if (r != SQLITE_DONE) { st = statusOfSqlite(r); break; }
+            if (r != SQLITE_DONE) { st = statusOfSqlite(r); note("remap of row " + std::to_string(rid) + ": " + sqliteText(c)); break; }
             chunkRows.push_back(rid);
         }
         if (buf.size() >= (4u << 20)) flushBytes();
     }
-    if (st == FLATSQL_OK && rowStatus != SQLITE_DONE) st = statusOfSqlite(rowStatus);
-    if (st == FLATSQL_OK && inventoryRows != uint64_t(f->k.rows)) st = FLATSQL_E_CORRUPT;
+    if (st == FLATSQL_OK && rowStatus != SQLITE_DONE) { st = statusOfSqlite(rowStatus); note("row inventory: " + sqliteText(inventory.get())); }
+    if (st == FLATSQL_OK && inventoryRows != uint64_t(f->k.rows)) {
+        st = FLATSQL_E_CORRUPT;
+        note("the row inventory holds " + std::to_string(inventoryRows) + " rows, the feed counts " + std::to_string(f->k.rows));
+    }
     // Release the old snapshot before checkpointing or closing the writer.
     inventory.reset();
     if (st == FLATSQL_OK && (!chunkRows.empty() || firstChunk)) flushCommit();
@@ -1014,15 +1028,16 @@ void compactWork(Engine* e, Type* t, Internal* in) {
     }
     CheckpointState state;
     if (st == FLATSQL_OK && !writeEvent) { compactWriteEvent(f, true); writeEvent = true; }
-    if (st == FLATSQL_OK) st = checkpointAppend(f, c, next.get(), k, &at, &previous, &state, true, &er);
-    if (st == FLATSQL_OK) st = streamSync(next.get());
+    if (st == FLATSQL_OK && (st = checkpointAppend(f, c, next.get(), k, &at, &previous, &state, true, &er)) != FLATSQL_OK)
+        note("checkpoint: " + sqliteText(c));
+    if (st == FLATSQL_OK && (st = streamSync(next.get())) != FLATSQL_OK) note("sync of generation " + std::to_string(gen));
     r = st == FLATSQL_OK ? SQLITE_OK : SQLITE_ERROR;
     if (st != FLATSQL_OK) {
         c->exec("ROLLBACK");
         writerUnpin(e, f);
         if (next) next->drop.store(true);
         in->status = st;
-        in->err = "compact " + f->path;
+        in->err = "compact " + f->path + (er.empty() ? "" : ": " + er);
         return;
     }
     // 2. The swap: readers find the new generation as soon as the commit
@@ -1056,6 +1071,7 @@ void compactWork(Engine* e, Type* t, Internal* in) {
                              compactTokens, compactObjects, {});
     if (r == SQLITE_OK) r = c->exec("COMMIT");
     if (r != SQLITE_OK) {
+        const std::string why = sqliteText(c);
         c->exec("ROLLBACK");
         writerUnpin(e, f);
         {
@@ -1076,7 +1092,7 @@ void compactWork(Engine* e, Type* t, Internal* in) {
         }
         next->drop.store(true);
         in->status = statusOfSqlite(r);
-        in->err = "compact commit " + f->path;
+        in->err = "compact commit " + f->path + ": " + why;
         return;
     }
     writerUnpin(e, f);

@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <cstdio>
 #include <cerrno>
 
@@ -231,8 +233,28 @@ int32_t latestSnapshot(Feed* f,Conn* c,Stream* stream,uint64_t previous,const Ch
     const bool hasObject=f->type->spec()->hasObject;
     if(!old.appliedThrough) {
         if(hasObject) {
-            auto* q=c->sql("SELECT kk,e,rid FROM r WHERE kk IS NOT NULL AND e IS NOT NULL ORDER BY kk,e DESC,cid,rid"); if(!q) return FLATSQL_E_IO; int rc;
-            while((rc=sqlite3_step(q))==SQLITE_ROW) { uint32_t key=uint32_t(sqlite3_column_int64(q,0)); if(!state->latest.count(key)) state->latest[key]={key,sqlite3_column_int64(q,1),uint64_t(sqlite3_column_int64(q,2)),0}; }
+            // Each object's latest row is the one ORDER BY kk,e DESC,cid,rid puts first: the newest epoch, then the
+            // lowest CID (a NULL first, as SQLite orders it), then the lowest rid. One walk of the rows in table order
+            // keeps each object's winner so far: SQLite's sorter would keep every row of the feed in the heap
+            // (SQLITE_TEMP_STORE=3), and a compaction of tens of millions of rows failed there (stack #3020).
+            auto* q=c->sql("SELECT kk,e,rid,cid FROM r WHERE kk IS NOT NULL AND e IS NOT NULL"); if(!q) return FLATSQL_E_IO; int rc;
+            std::unordered_map<uint32_t,std::pair<bool,std::string>> cids;  // the winner's CID: held, and its bytes
+            while((rc=sqlite3_step(q))==SQLITE_ROW) {
+                const uint32_t key=uint32_t(sqlite3_column_int64(q,0)); const int64_t epoch=sqlite3_column_int64(q,1);
+                const uint64_t rid=uint64_t(sqlite3_column_int64(q,2));
+                const bool held=sqlite3_column_type(q,3)!=SQLITE_NULL;
+                const auto* bytes=static_cast<const char*>(sqlite3_column_blob(q,3)); const size_t n=size_t(sqlite3_column_bytes(q,3));
+                auto it=state->latest.find(key);
+                bool better=it==state->latest.end() || epoch>it->second.epoch;
+                if(!better && epoch==it->second.epoch) {
+                    const auto& w=cids[key];
+                    const int order=held!=w.first?(held?1:-1):std::string_view(bytes?bytes:"",n).compare(w.second);
+                    better=order<0 || (order==0 && rid<it->second.rid);
+                }
+                if(!better) continue;
+                state->latest[key]={key,epoch,rid,0};
+                cids[key]={held,std::string(bytes?bytes:"",n)};
+            }
             sqlite3_reset(q); if(rc!=SQLITE_DONE) return statusOfSqlite(rc);
         }
         TailChanges tail; return changes(stream,previous,0,&tail,state,false);
