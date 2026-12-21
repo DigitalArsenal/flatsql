@@ -161,6 +161,7 @@ int32_t checkpointFeed(Feed*,bool force,std::string* err);
 void checkpointSchedule(Feed*);
 int32_t checkpointInstallReady(Feed*);
 void checkpointLoop(Engine*);
+void checkpointWorkerSignalStop(Engine*);
 void checkpointWorkerStop(Engine*);
 // Test-only: runs on the preparation thread once its snapshot is taken.
 extern std::function<void(Feed*)> checkpointPreparedHook;

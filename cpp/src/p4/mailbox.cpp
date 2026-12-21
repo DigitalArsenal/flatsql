@@ -11,6 +11,7 @@
 // ring; a full ring makes the producer wait on its own doorbell (1 ms) without
 // holding a read transaction or a writer lock.
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include <chrono>
@@ -347,14 +348,29 @@ const std::vector<std::string>& colsOfWrite(uint32_t op) {
 
 void pushTask(Engine* e, Type* t, WriteTask* wt) {
     WriterState& ws = *e->writers[t->owner];
+    bool dead = false;
     {
         std::lock_guard<std::mutex> g(ws.mu);
-        t->backlog.push_back(wt);
-        t->backlogRecords += wt->records;
-        if (!t->ready) {
-            t->ready = true;
-            ws.ready.push_back(t);
+        if (ws.exited) {
+            dead = true;
+        } else {
+            t->backlog.push_back(wt);
+            t->backlogRecords += wt->records;
+            if (!t->ready) {
+                t->ready = true;
+                ws.ready.push_back(t);
+            }
         }
+    }
+    if (dead) {
+        if (wt->internal) {
+            wt->internal->status = FLATSQL_E_STOPPED;
+            wt->internal->done.store(true, std::memory_order_release);
+        } else {
+            doneStatus(e, wt->slot, colsOfWrite(wt->op), FLATSQL_E_STOPPED, "stopping");
+        }
+        delete wt;
+        return;
     }
     e->wake(e->firstOfClass[1] + t->owner);
 }
@@ -707,7 +723,22 @@ void writerLoop(Engine* e, uint32_t wi) {
             }
             continue;
         }
-        if (idle && e->queues[0].empty() && e->stopping.load()) { checkpointWriter(e, wi, true, true); break; }
+        if (idle && e->queues[0].empty() && e->stopping.load(std::memory_order_acquire)) {
+            bool canExit = false;
+            {
+                std::lock_guard<std::mutex> g(ws.mu);
+                if (ws.ready.empty()) {
+                    ws.exited = true;
+                    canExit = true;
+                }
+            }
+            if (canExit) {
+                drain(ws);
+                release(ws);
+                break;
+            }
+            continue;
+        }
         if (idle && e->queues[0].empty()) checkpointWriter(e, wi, true, false);
         b.state.store(0, std::memory_order_seq_cst);
         if (idle && e->queues[0].empty() && b.doorbell.load(std::memory_order_acquire) == seq)
@@ -720,7 +751,8 @@ void writerLoop(Engine* e, uint32_t wi) {
     }
     ws.icv.notify_all();
     if (ws.indexer.joinable()) ws.indexer.join();
-    b.state.store(2);
+    b.state.store(2, std::memory_order_release);
+    signalStopProgress(e);
 }
 
 // ---- lanes ------------------------------------------------------------------------------------------
@@ -851,7 +883,8 @@ void laneLoop(Engine* e, uint32_t ti, uint32_t cls) {
         b.state.store(1, std::memory_order_seq_cst);
     }
     p4sql_lane_free(&L);
-    b.state.store(2);
+    b.state.store(2, std::memory_order_release);
+    signalStopProgress(e);
 }
 
 }  // namespace
@@ -861,7 +894,14 @@ void laneLoop(Engine* e, uint32_t ti, uint32_t cls) {
 // worker left) sends the others home before they touch anything: the engine
 // is as it was before the call, and FLATSQL_E_BUSY says to retry.
 int32_t startThreads(Engine* e) {
+    if (e->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     if (e->started) return FLATSQL_E_ARG;
+    e->slowDone.store(false, std::memory_order_release);
+    e->ckDone.store(false, std::memory_order_release);
+    e->finalizeDone.store(false, std::memory_order_release);
+    e->stopDone.store(false, std::memory_order_release);
+    e->stopStatus.store(FLATSQL_OK, std::memory_order_release);
+    for (uint32_t i = 0; i < e->nThreads; i++) e->bells[i].state.store(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> g(e->startMu);
         e->startGate = 0;
@@ -884,6 +924,7 @@ int32_t startThreads(Engine* e) {
     // Each writer's indexer first (a writer hands it units from its start).
     for (uint32_t w = 0; w < e->writers.size(); w++) {
         e->writers[w]->istop = false;
+        e->writers[w]->exited = false;
         spawn(e->writers[w]->indexer, [e, w] { indexerLoop(e, w); });
     }
     e->threads.clear();
@@ -923,102 +964,229 @@ int32_t startThreads(Engine* e) {
 }
 
 // ---- stop -------------------------------------------------------------------------------------------
-int32_t engineStop(Engine* e, double deadlineMs) {
-    e->stopping.store(true);
-    if (e->stopWord) e->stopWord->store(1, std::memory_order_release);
-    if (e->bells)
-        for (uint32_t i = 0; i < e->nThreads; i++) e->wake(i);
-    const uint64_t until = monoNs() + uint64_t(deadlineMs > 0 ? deadlineMs : 0) * 1000000ull;
-    if (e->started) {
-        {
-            std::lock_guard<std::mutex> g(e->slowMu);
-            e->slowStop = true;
-            e->slowCv.notify_all();
-        }
-        if (e->slowThread.joinable()) e->slowThread.join();
-        checkpointWorkerStop(e);
-        for (;;) {
-            bool all = true;
-            for (uint32_t i = 0; i < e->nThreads; i++) all = all && e->bells[i].state.load() == 2;
-            if (all) break;
-            if (deadlineMs > 0 && monoNs() >= until) return FLATSQL_E_BUSY;
-            for (uint32_t i = 0; i < e->nThreads; i++) e->wake(i);
-            ps::sleepNs(1000000);
-        }
-        for (auto& th : e->threads)
-            if (th.joinable()) th.join();
-        e->threads.clear();
-        e->started = false;
+void signalStopProgress(Engine* e) {
+    { std::lock_guard<std::mutex> g(e->stopMu); }
+    e->stopCv.notify_all();
+}
+
+namespace {
+bool otherThreadsStopped(Engine* e) {
+    if (!e->slowDone.load(std::memory_order_acquire)) return false;
+    if (!e->ckDone.load(std::memory_order_acquire)) return false;
+    for (uint32_t i = 0; i < e->nThreads; i++) {
+        if (i == e->maintThread) continue;
+        if (e->bells[i].state.load(std::memory_order_acquire) != 2) return false;
     }
+    return true;
+}
+
+bool allThreadsStopped(Engine* e) {
+    if (!otherThreadsStopped(e)) return false;
+    if (!e->finalizeDone.load(std::memory_order_acquire)) return false;
+    return e->bells[e->maintThread].state.load(std::memory_order_acquire) == 2;
+}
+}  // namespace
+
+void waitOtherThreadsQuiesced(Engine* e) {
+    std::unique_lock<std::mutex> g(e->stopMu);
+    while (!otherThreadsStopped(e)) {
+        g.unlock();
+        for (uint32_t i = 0; i < e->nThreads; i++)
+            if (i != e->maintThread) e->wake(i);
+        g.lock();
+        if (otherThreadsStopped(e)) break;
+        e->stopCv.wait_for(g, std::chrono::milliseconds(1), [&] { return otherThreadsStopped(e); });
+    }
+}
+
+int32_t finalizeEngineFiles(Engine* e, bool bounded, uint64_t until, bool* completed) {
+    auto expired = [&]() { return bounded && monoNs() >= until; };
+    auto noteErr = [&](int32_t rc) {
+        if (rc != FLATSQL_OK) {
+            int32_t expected = FLATSQL_OK;
+            e->stopStatus.compare_exchange_strong(expected, rc, std::memory_order_acq_rel);
+        }
+    };
+    if (completed) *completed = false;
+
+    checkpointWorkerSignalStop(e);
+
     // Slots that never ran.
     for (int k = 0; k < 4 && e->queues[k].w; k++) {
         uint32_t slot;
         while (e->queues[k].pop(&slot)) {
             SlotHeader* h = e->slot(slot);
             uint32_t expect = FLATSQL_SLOT_QUEUED;
-            if (h->state.compare_exchange_strong(expect, FLATSQL_SLOT_RUNNING)) slotDone(e, slot, FLATSQL_E_STOPPED, "stopping", 0);
+            if (h->state.compare_exchange_strong(expect, FLATSQL_SLOT_RUNNING))
+                slotDone(e, slot, FLATSQL_E_STOPPED, "stopping", 0);
         }
     }
+
     std::vector<Type*> types;
     {
         std::lock_guard<std::mutex> g(e->typesMu);
         for (auto& t : e->types) types.push_back(t.get());
     }
-    int32_t checkpointStatus = FLATSQL_OK;
+
+    // Final durable feed checkpoints (stream FCK/FSG + sync + feed DB meta commit).
     for (Type* t : types) {
-        if (!t->hasFiles.load(std::memory_order_acquire)) continue; // stop is idempotent, including after a crash
+        if (!t->hasFiles.load(std::memory_order_acquire)) continue;  // stop is idempotent, including after a crash
         std::vector<Feed*> feeds;
-        { std::lock_guard<std::mutex> g(t->mu); for (auto& f : t->feeds) if (f->created && !f->quarantined) feeds.push_back(f.get()); }
-        for (Feed* f : feeds) { std::string err; const int32_t rc = checkpointFeed(f, true, &err); if (checkpointStatus == FLATSQL_OK && rc != FLATSQL_OK) checkpointStatus = rc; }
-        { std::lock_guard<std::mutex> g(t->mu); for (auto& f : t->feeds) f->checkpointPlan.reset(); }  // unused plans pin their streams
-    }
-    // Close every writer connection with a TRUNCATE checkpoint.
-    std::vector<Conn*> conns;
-    {
-        std::lock_guard<std::mutex> g(e->wconnMu);
-        for (Feed* f : e->wlru) {
-            conns.push_back(f->w);
-            f->w = nullptr;
-            f->inLru = false;
+        {
+            std::lock_guard<std::mutex> g(t->mu);
+            for (auto& f : t->feeds)
+                if (f->created && !f->quarantined && !f->stopCheckpointed) feeds.push_back(f.get());
         }
-        e->wlru.clear();
-        e->nWConn = 0;
+        for (Feed* f : feeds) {
+            if (expired()) return FLATSQL_E_BUSY;
+            std::string err;
+            noteErr(checkpointFeed(f, true, &err));
+            std::lock_guard<std::mutex> g(t->mu);
+            f->stopCheckpointed = true;
+        }
+        {
+            std::lock_guard<std::mutex> g(t->mu);
+            for (auto& f : t->feeds) f->checkpointPlan.reset();  // unused plans pin their streams
+        }
     }
-    {
-        std::lock_guard<std::mutex> g(e->maintMu);
-        for (auto& mt : e->maintQ)
-            if (mt.kind == MaintTask::kClose && mt.conn) conns.push_back(mt.conn);
-        e->maintQ.clear();
+
+    // Close all pooled reader connections before TRUNCATE checkpoints.
+    e->rpool.closeAll();
+
+    // Collect every open feed writer and pending maintenance-close connection once.
+    if (!e->stopConnsCollected) {
+        {
+            std::lock_guard<std::mutex> g(e->wconnMu);
+            for (Feed* f : e->wlru) {
+                if (f->w) e->stopCloseConns.push_back(f->w);
+                f->w = nullptr;
+                f->inLru = false;
+            }
+            e->wlru.clear();
+            e->nWConn = 0;
+        }
+        {
+            std::lock_guard<std::mutex> g(e->maintMu);
+            for (auto& mt : e->maintQ) {
+                if (mt.kind == MaintTask::kClose && mt.conn) {
+                    e->stopCloseConns.push_back(mt.conn);
+                } else if (mt.kind == MaintTask::kSlot) {
+                    SlotOut out(e, mt.slot);
+                    out.enc.header({});
+                    out.end(FLATSQL_E_STOPPED, "stopping");
+                }
+            }
+            e->maintQ.clear();
+        }
+        e->stopConnsCollected = true;
     }
-    for (Conn* c : conns) {
-        cacheCheckpoint(c->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+
+    // Close every writer connection with a TRUNCATE checkpoint.
+    while (!e->stopCloseConns.empty()) {
+        if (expired()) return FLATSQL_E_BUSY;
+        Conn* c = e->stopCloseConns.front();
+        e->stopCloseConns.pop_front();
+        const int r = cacheCheckpoint(c->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        if (r != SQLITE_OK) noteErr(statusOfSqlite(r));
         e->bump(kStTruncate);
         delete c;
     }
-    e->rpool.closeAll();
+
+    // Close each type's index, FTS database, and feed streams.
     for (Type* t : types) {
-        t->hasFiles.store(false, std::memory_order_release);  // closed: nothing reads or flushes them again
         if (t->idx) {
-            cacheCheckpoint(t->idx->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+            if (expired()) return FLATSQL_E_BUSY;
+            const int r = cacheCheckpoint(t->idx->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+            if (r != SQLITE_OK) noteErr(statusOfSqlite(r));
             delete t->idx;
             t->idx = nullptr;
         }
-        {
-            // The streams (a generation a compaction replaced is unlinked now).
+        if (t->fts) {
+            if (expired()) return FLATSQL_E_BUSY;
+            const int r = cacheCheckpoint(t->fts->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+            if (r != SQLITE_OK) noteErr(statusOfSqlite(r));
+            delete t->fts;
+            t->fts = nullptr;
+        }
+        if (t->hasFiles.load(std::memory_order_acquire)) {
             std::vector<Feed*> fs;
             {
                 std::lock_guard<std::mutex> g(t->mu);
                 for (auto& f : t->feeds) fs.push_back(f.get());
             }
             for (Feed* f : fs) streamClose(f);
-        }
-        if (t->fts) {
-            delete t->fts;
-            t->fts = nullptr;
+            t->hasFiles.store(false, std::memory_order_release);  // closed: nothing reads or flushes them again
         }
     }
     e->rowCache->trim(std::chrono::seconds(0));
-    return checkpointStatus;
+    if (completed) *completed = true;
+    return e->stopStatus.load(std::memory_order_acquire);
+}
+
+int32_t engineStop(Engine* e, double deadlineMs) {
+    if (!(deadlineMs >= 0)) return FLATSQL_E_ARG;
+    if (e->stopDone.load(std::memory_order_acquire))
+        return e->stopStatus.load(std::memory_order_acquire);
+
+    const bool bounded = deadlineMs > 0 && std::isfinite(deadlineMs);
+    const uint64_t now = monoNs();
+    uint64_t until = 0;
+    if (bounded) {
+        const double ns = deadlineMs * 1000000.0;
+        const uint64_t delta = ns >= 1e18 ? 1000000000000000000ull : uint64_t(ns);
+        until = now + delta;
+    }
+
+    // Signal all workers to quiesce (idempotent on repeated calls after E_BUSY).
+    e->stopping.store(true, std::memory_order_release);
+    if (e->stopWord) e->stopWord->store(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> g(e->slowMu);
+        e->slowStop = true;
+    }
+    e->slowCv.notify_all();
+    checkpointWorkerSignalStop(e);
+    if (e->bells)
+        for (uint32_t i = 0; i < e->nThreads; i++) e->wake(i);
+
+    if (e->started) {
+        std::unique_lock<std::mutex> g(e->stopMu);
+        for (;;) {
+            if (allThreadsStopped(e)) break;
+            const uint64_t cur = monoNs();
+            if (bounded && cur >= until) return FLATSQL_E_BUSY;
+            g.unlock();
+            for (uint32_t i = 0; i < e->nThreads; i++) e->wake(i);
+            g.lock();
+            if (allThreadsStopped(e)) break;
+            uint64_t waitNs = 1000000ull;
+            if (bounded) {
+                const uint64_t cur2 = monoNs();
+                if (cur2 >= until) return FLATSQL_E_BUSY;
+                waitNs = std::min(waitNs, until - cur2);
+            }
+            e->stopCv.wait_for(g, std::chrono::nanoseconds(waitNs), [&] { return allThreadsStopped(e); });
+        }
+        g.unlock();
+        // Every thread has finished its storage work and published its done flag
+        // immediately before returning, so joins now reclaim OS threads promptly.
+        if (e->slowThread.joinable()) e->slowThread.join();
+        if (e->ckThread.joinable()) e->ckThread.join();
+        for (auto& th : e->threads)
+            if (th.joinable()) th.join();
+        e->threads.clear();
+        e->started = false;
+        e->stopDone.store(true, std::memory_order_release);
+        return e->stopStatus.load(std::memory_order_acquire);
+    }
+
+    // Unstarted engine: run finalization directly with per-step deadline checks.
+    bool completed = false;
+    const int32_t rc = finalizeEngineFiles(e, bounded, until, &completed);
+    if (!completed) return FLATSQL_E_BUSY;
+    e->finalizeDone.store(true, std::memory_order_release);
+    e->stopDone.store(true, std::memory_order_release);
+    return rc;
 }
 
 }  // namespace p4
