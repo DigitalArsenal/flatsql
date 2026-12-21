@@ -579,6 +579,7 @@ struct Feed {
     int wPins = 0;
     std::list<Feed*>::iterator lru;
     bool inLru = false;
+    bool stopCheckpointed = false;
 };
 
 // A producer token of the type (a copy's identity). Type-wide ids, in
@@ -765,6 +766,7 @@ struct WriteTask {
 struct WriterState {
     std::mutex mu;
     std::deque<Type*> ready;  // types with a backlog
+    bool exited = false;      // set under mu when writerLoop stops accepting tasks
     // The writer's indexer thread and its queue (imu): units in plan order.
     // A round takes every queued unit. After a failed round the indexer fails
     // every unit it takes (poison) until the writer has cut the streams back.
@@ -910,6 +912,17 @@ struct P4Engine {
     std::deque<flatsql::p4::Feed*> ckQ;
     std::deque<flatsql::p4::Feed*> fsgQ;  // feeds whose row-order segments to check (fsgVerifySchedule)
     bool ckStop = false;
+    // Shutdown coordination: maintenanceLoop runs final durable checkpoints off
+    // the flatsql_stop caller thread once all other threads have quiesced.
+    std::mutex stopMu;
+    std::condition_variable stopCv;
+    std::atomic<bool> slowDone{false};
+    std::atomic<bool> ckDone{false};
+    std::atomic<bool> finalizeDone{false};
+    std::atomic<bool> stopDone{false};
+    std::atomic<int32_t> stopStatus{FLATSQL_OK};
+    bool stopConnsCollected = false;
+    std::deque<flatsql::p4::Conn*> stopCloseConns;
 
     flatsql::p4::SlotHeader* slot(uint32_t i) {
         const int p = i < nSlots[0] ? 0 : 1;
@@ -1370,6 +1383,9 @@ extern thread_local uint32_t tThread;  // the running service thread's index
 int32_t mailboxInit(P4Engine* e, std::string* err);
 void mailboxLayout(P4Engine* e, FlatSQLLayout* out);
 int32_t startThreads(P4Engine* e);
+void signalStopProgress(P4Engine* e);
+void waitOtherThreadsQuiesced(P4Engine* e);
+int32_t finalizeEngineFiles(P4Engine* e, bool bounded, uint64_t until, bool* completed);
 // Queues a write task on its type's writer (internal tasks too).
 void pushTask(P4Engine* e, Type* t, WriteTask* wt);
 // The slot's output: append bytes to its ring (waits for space; checks cancel).

@@ -204,6 +204,24 @@ be created it starts none and returns `FLATSQL_E_BUSY` (-6). The engine is as
 before the call; `flatsql_start` may be called again, or `flatsql_stop`. In
 Node, `open()` then rejects with a `FlatSQLError` of status -6 (for example
 when `maxThreads` caps the host's pool below the engine's threads); in a
-browser, with the `FlatSQLThreadPoolError` above. The distributed private runtime
-adapters bundle only the necessary published SDK host code and its license;
-they do not bring the SDK's legacy FlatSQL dependency into the package.
+browser, with the `FlatSQLThreadPoolError` above.
+
+`flatsql_stop(deadlineMs)` covers worker-thread quiescing, final serial feed
+checkpoints, SQLite `TRUNCATE` checkpoints, and file closes. For a started
+engine, final checkpoints and closes run off the caller thread once all other
+worker threads have quiesced:
+- `deadlineMs > 0` bounds the call and returns `FLATSQL_E_BUSY` (-6) at the
+  deadline even while a storage sync call is in progress; remaining shutdown
+  work continues in the background, and callers may safely retry
+  `flatsql_stop`.
+- `deadlineMs == 0` waits without a deadline until shutdown completes; negative
+  or `NaN` returns `FLATSQL_E_ARG` (-1).
+- An incomplete shutdown is never labeled `FLATSQL_OK`. While a stop has not
+  completed, `flatsql_init` returns `FLATSQL_E_BUSY` (fencing a new open on the
+  instance) and mutating control calls return `FLATSQL_E_STOPPED` (-11). Once
+  complete, repeated `flatsql_stop` calls idempotently return `FLATSQL_OK` or
+  the first durable checkpoint error.
+
+The distributed private runtime adapters bundle only the necessary published SDK
+host code and its license; they do not bring the SDK's legacy FlatSQL dependency
+into the package.

@@ -957,7 +957,7 @@ void maintenanceLoop(Engine* e, uint32_t thread) {
             MaintTask mt;
             {
                 std::lock_guard<std::mutex> g(e->maintMu);
-                if (e->maintQ.empty()) break;
+                if (e->maintQ.empty() || e->stopping.load(std::memory_order_acquire)) break;
                 mt = e->maintQ.front();
                 e->maintQ.pop_front();
             }
@@ -1046,13 +1046,30 @@ void maintenanceLoop(Engine* e, uint32_t thread) {
     }
     for (auto& kv : m.conns) delete kv.second;
     m.conns.clear();
-    b.state.store(2);
+    // Wait until every other engine thread has quiesced, then execute the final
+    // durable feed/database checkpoints and closes off the flatsql_stop caller
+    // thread so a bounded stop returns FLATSQL_E_BUSY at its deadline even when
+    // an in-progress storage sync is slow.
+    waitOtherThreadsQuiesced(e);
+    const int32_t finalRc = finalizeEngineFiles(e, false, 0, nullptr);
+    e->stopStatus.store(finalRc, std::memory_order_release);
+    e->finalizeDone.store(true, std::memory_order_release);
+    b.state.store(2, std::memory_order_release);
+    signalStopProgress(e);
 }
 
 // The long work: REBUILD and QUOTA_GC slots in arrival order, then on each
 // tick (100 ms busy, 2 s idle: Pace) the full-text catch-up and, when the
 // store's files have changed (Housekeep), the configured quota.
 void slowLoop(Engine* e) {
+    e->slowDone.store(false, std::memory_order_release);
+    struct SlowDoneGuard {
+        Engine* e;
+        ~SlowDoneGuard() {
+            e->slowDone.store(true, std::memory_order_release);
+            signalStopProgress(e);
+        }
+    } doneGuard{e};
     uint64_t lastTick = 0;
     Pace pace;
     Housekeep quota;

@@ -33,6 +33,9 @@ const H_MAX_PAGES = 4;
 const H_NEXT_PAGE = 5;
 const H_WRITES = 6;
 const H_SYNCS = 7;
+const H_SYNC_DELAY_MS = 8;
+const H_SYNC_HOLD = 9;
+const H_SYNCS_IN_FLIGHT = 10;
 const H_WORDS = 16;
 // File words: state, lock, flags, head page entry, pathLen, pad x3.
 const F_WORDS = 8;
@@ -256,16 +259,36 @@ export function createFaultInterposer(buffer, _root) {
     if (op === "sync") {
       const [fd] = args;
       const id = fdFile.get(fd);
-      const r = fn(...args);
-      if (id !== undefined) {
-        lock(v, id);
-        // Everything written before this sync returned is durable.
-        v.files[id * F_WORDS + F_HEAD] = -1;
-        v.files[id * F_WORDS + F_FLAGS] &= ~FLAG_TRACKED;
-        unlock(v, id);
-        Atomics.add(v.h, H_SYNCS, 1);
+      Atomics.add(v.h, H_SYNCS_IN_FLIGHT, 1);
+      try {
+        const delayMs = Atomics.load(v.h, H_SYNC_DELAY_MS);
+        if (delayMs > 0) {
+          const until = performance.now() + delayMs;
+          for (;;) {
+            if (Atomics.load(v.h, H_FROZEN)) throw frozenError();
+            const left = until - performance.now();
+            if (left <= 0) break;
+            Atomics.wait(v.h, H_FROZEN, 0, Math.min(left, 25));
+          }
+        }
+        while (Atomics.load(v.h, H_SYNC_HOLD) !== 0) {
+          if (Atomics.load(v.h, H_FROZEN)) throw frozenError();
+          Atomics.wait(v.h, H_SYNC_HOLD, 1, 25);
+        }
+        if (Atomics.load(v.h, H_FROZEN)) throw frozenError();
+        const r = fn(...args);
+        if (id !== undefined) {
+          lock(v, id);
+          // Everything written before this sync returned is durable.
+          v.files[id * F_WORDS + F_HEAD] = -1;
+          v.files[id * F_WORDS + F_FLAGS] &= ~FLAG_TRACKED;
+          unlock(v, id);
+          Atomics.add(v.h, H_SYNCS, 1);
+        }
+        return r;
+      } finally {
+        Atomics.sub(v.h, H_SYNCS_IN_FLIGHT, 1);
       }
-      return r;
     }
     if (op === "syncdir") {
       const r = fn(...args);
@@ -302,11 +325,23 @@ function overlayApi(buffer) {
     /** Every later mutating call fails with EIO (the process is dying). */
     freeze() {
       Atomics.store(v.h, H_FROZEN, 1);
+      Atomics.notify(v.h, H_FROZEN);
+      Atomics.notify(v.h, H_SYNC_HOLD);
+    },
+    /** Add a controlled delay (ms) to each host sync call (0 disables). */
+    setSyncDelayMs(ms) {
+      Atomics.store(v.h, H_SYNC_DELAY_MS, Math.max(0, Math.trunc(ms)));
+    },
+    /** Hold all host sync calls until released with holdSync(false) or freeze(). */
+    holdSync(hold) {
+      Atomics.store(v.h, H_SYNC_HOLD, hold ? 1 : 0);
+      if (!hold) Atomics.notify(v.h, H_SYNC_HOLD);
     },
     stats() {
       return {
         writes: Atomics.load(v.h, H_WRITES),
         syncs: Atomics.load(v.h, H_SYNCS),
+        syncsInFlight: Atomics.load(v.h, H_SYNCS_IN_FLIGHT),
         pagesUsed: Math.min(Atomics.load(v.h, H_NEXT_PAGE), v.maxPages),
         overflow: Atomics.load(v.h, H_OVERFLOW) !== 0,
       };

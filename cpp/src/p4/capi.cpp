@@ -32,8 +32,14 @@ int32_t p4_cid_parse(const char* text,uint32_t length,uint8_t out[36]) {
 
 FLATSQL_EXPORT("flatsql_init") int32_t flatsql_init(const uint8_t* cfg, int32_t cfgLen) {
     if (gEngine) {
-        if (gEngine->started && !gEngine->stopping.load()) return FLATSQL_E_ARG;  // one engine per instance
-        flatsql::p4::engineStop(gEngine, 0);
+        if (gEngine->stopping.load(std::memory_order_acquire) && !gEngine->stopDone.load(std::memory_order_acquire))
+            return FLATSQL_E_BUSY;  // fence new open while a prior stop is still completing
+        if (gEngine->started && !gEngine->stopping.load(std::memory_order_acquire))
+            return FLATSQL_E_ARG;  // one engine per instance
+        if (!gEngine->stopDone.load(std::memory_order_acquire)) {
+            flatsql::p4::engineStop(gEngine, 0);
+            if (!gEngine->stopDone.load(std::memory_order_acquire)) return FLATSQL_E_BUSY;
+        }
         delete gEngine;
         gEngine = nullptr;
     }
@@ -52,7 +58,7 @@ FLATSQL_EXPORT("flatsql_init") int32_t flatsql_init(const uint8_t* cfg, int32_t 
 }
 
 FLATSQL_EXPORT("flatsql_start") int32_t flatsql_start(void) {
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     return flatsql::p4::startThreads(gEngine);
 }
 
@@ -73,7 +79,7 @@ FLATSQL_EXPORT("flatsql_wake") int32_t flatsql_wake(uint32_t* addr, int32_t n) {
 }
 
 FLATSQL_EXPORT("flatsql_register_type") int32_t flatsql_register_type(const uint8_t* spec, int32_t specLen) {
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     if (!spec || specLen <= 0) return FLATSQL_E_ARG;
     std::string err;
     const int32_t rc = flatsql::p4::engineRegisterType(gEngine, spec, size_t(specLen), &err);
@@ -82,7 +88,7 @@ FLATSQL_EXPORT("flatsql_register_type") int32_t flatsql_register_type(const uint
 }
 
 FLATSQL_EXPORT("flatsql_validate_type") int32_t flatsql_validate_type(const uint8_t* spec, int32_t specLen) {
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     if (!spec || specLen <= 0) return FLATSQL_E_ARG;
     std::string err;
     const int32_t rc = flatsql::p4::engineRegisterType(gEngine, spec, size_t(specLen), &err, true);
@@ -91,7 +97,7 @@ FLATSQL_EXPORT("flatsql_validate_type") int32_t flatsql_validate_type(const uint
 }
 
 FLATSQL_EXPORT("flatsql_set_quota") int32_t flatsql_set_quota(double bytes) {
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     if (!(bytes >= 0)) return FLATSQL_E_ARG;
     gEngine->quota.store(uint64_t(bytes));
     if (bytes == 0) {
@@ -106,7 +112,7 @@ FLATSQL_EXPORT("flatsql_set_quota") int32_t flatsql_set_quota(double bytes) {
 }
 
 FLATSQL_EXPORT("flatsql_activate") int32_t flatsql_activate(void) {
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     gLastError.clear();
     return flatsql::p4::engineActivate(gEngine, &gLastError);
 }
@@ -117,6 +123,7 @@ FLATSQL_EXPORT("flatsql_stats") int32_t flatsql_stats(uint8_t* out, int32_t cap)
 }
 
 FLATSQL_EXPORT("flatsql_stop") int32_t flatsql_stop(double deadlineMs) {
+    if (!(deadlineMs >= 0)) return FLATSQL_E_ARG;
     if (!gEngine) return FLATSQL_OK;
     return flatsql::p4::engineStop(gEngine, deadlineMs);
 }
@@ -130,7 +137,7 @@ FLATSQL_EXPORT("flatsql_free") void flatsql_free(void* p) { std::free(p); }
 FLATSQL_EXPORT("flatsql_record_request") int32_t flatsql_record_request(
     int32_t opcode, const uint8_t* frames, int32_t size, const uint8_t* metadata, int32_t metadataSize, uint8_t** output, uint32_t* outLen) {
     using namespace flatsql::p4;
-    if (!gEngine) return FLATSQL_E_STOPPED;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
     if (opcode != FLATSQL_OPC_PUT && opcode != FLATSQL_OPC_DELETE) return FLATSQL_E_ARG;
     if (!frames || size < 12 || metadataSize < 0 || (!metadata && metadataSize) || !output || !outLen) return FLATSQL_E_ARG;
     *output = nullptr;

@@ -75,12 +75,16 @@ void verifyFeed(Feed* f) {
     { std::lock_guard<std::mutex> g(f->type->mu); ck=f->checkpoint; }
     int32_t st=FLATSQL_OK; auto stream=ck?streamCur(f,&st):nullptr;
     if(stream && st==FLATSQL_OK)
-        for(const auto& d:ck->segments) if(d.kind>=kFsgSeq) { std::shared_ptr<const FsgVerified> v; if(checkpointVerifyPairs(f,stream.get(),d,&v)!=FLATSQL_OK) break; }
+        for(const auto& d:ck->segments) {
+            if(f->type->e->stopping.load(std::memory_order_acquire)) break;
+            if(d.kind>=kFsgSeq) { std::shared_ptr<const FsgVerified> v; if(checkpointVerifyPairs(f,stream.get(),d,&v)!=FLATSQL_OK) break; }
+        }
     std::lock_guard<std::mutex> g(f->fsgMu); f->fsgVerifying=false;
 }
 }
 
 void checkpointLoop(Engine* e) {
+    e->ckDone.store(false, std::memory_order_release);
     for(;;) {
         Feed* f; bool verify=false;
         { std::unique_lock<std::mutex> g(e->ckMu);
@@ -102,16 +106,22 @@ void checkpointLoop(Engine* e) {
           if(rc==FLATSQL_OK) f->checkpointPlan=std::move(plan); else f->checkpointRetryAt=monoNs()+(rc==FLATSQL_E_BUDGET?600000000000ull:1000000000ull); }
         if(rc==FLATSQL_OK) e->wake(e->firstOfClass[1]+f->type->owner);
     }
+    e->ckDone.store(true, std::memory_order_release);
+    signalStopProgress(e);
 }
 
-void checkpointWorkerStop(Engine* e) {
+void checkpointWorkerSignalStop(Engine* e) {
     std::deque<Feed*> left;
     std::deque<Feed*> verifying;
     { std::lock_guard<std::mutex> g(e->ckMu); e->ckStop=true; left.swap(e->ckQ); verifying.swap(e->fsgQ); }
     e->ckCv.notify_all();
-    if(e->ckThread.joinable()) e->ckThread.join();
     for(Feed* f:left) { std::lock_guard<std::mutex> g(f->type->mu); f->checkpointPreparing=false; }
     for(Feed* f:verifying) { std::lock_guard<std::mutex> g(f->fsgMu); f->fsgVerifying=false; }
+}
+
+void checkpointWorkerStop(Engine* e) {
+    checkpointWorkerSignalStop(e);
+    if(e->ckThread.joinable()) e->ckThread.join();
 }
 
 int32_t checkpointInstallReady(Feed* f) {

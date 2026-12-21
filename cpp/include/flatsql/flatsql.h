@@ -137,6 +137,8 @@ enum {
 /* ---- §3.3 Exports (exact) ------------------------------------------------ */
 
 FLATSQL_EXPORT("flatsql_init")          int32_t flatsql_init(const uint8_t* cfg, int32_t cfgLen);
+                                                                        /* FLATSQL_E_ARG if running; FLATSQL_E_BUSY while a
+                                                                           prior flatsql_stop has not completed */
 FLATSQL_EXPORT("flatsql_start")         int32_t flatsql_start(void);      /* >= 0: threads started; FLATSQL_E_BUSY: a thread
                                                                               could not be created, none was started, retry */
 FLATSQL_EXPORT("flatsql_layout")        int32_t flatsql_layout(FlatSQLLayout* out); /* bytes written = 640 */
@@ -149,7 +151,15 @@ FLATSQL_EXPORT("flatsql_capabilities")  int32_t flatsql_capabilities(void);
 FLATSQL_EXPORT("flatsql_set_quota")     int32_t flatsql_set_quota(double bytes);   /* 0 = none */
 FLATSQL_EXPORT("flatsql_activate")      int32_t flatsql_activate(void);            /* create mode 2 only */
 FLATSQL_EXPORT("flatsql_stats")         int32_t flatsql_stats(uint8_t* out, int32_t cap); /* bytes written; u64 LE array §3.10 */
-FLATSQL_EXPORT("flatsql_stop")          int32_t flatsql_stop(double deadlineMs);   /* FLATSQL_OK, or FLATSQL_E_BUSY at the deadline */
+/* Cooperative shutdown covering worker quiescing, final feed/database
+ * checkpoints, and file closes. deadlineMs > 0 bounds the call and returns
+ * FLATSQL_E_BUSY at the deadline while shutdown continues off the caller
+ * thread; retry flatsql_stop until it completes. deadlineMs == 0 waits
+ * without a deadline. Negative/NaN returns FLATSQL_E_ARG. Completed stop
+ * returns FLATSQL_OK or the first durable checkpoint error (idempotent on
+ * repeat; an incomplete shutdown is never FLATSQL_OK). While incomplete,
+ * flatsql_init returns FLATSQL_E_BUSY and mutating calls return E_STOPPED. */
+FLATSQL_EXPORT("flatsql_stop")          int32_t flatsql_stop(double deadlineMs);
 FLATSQL_EXPORT("flatsql_alloc")         void*   flatsql_alloc(int32_t n);          /* wasm only */
 FLATSQL_EXPORT("flatsql_free")          void    flatsql_free(void* p);             /* wasm only */
 
