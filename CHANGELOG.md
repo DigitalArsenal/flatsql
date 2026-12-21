@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.12.27
+
+- `flatsql_stop(deadlineMs)` now accounts for every worker-thread join (`slowThread`,
+  `ckThread`, writers, indexers, lanes) and every final serial feed and database
+  checkpoint (`checkpointFeed`, `SQLITE_CHECKPOINT_TRUNCATE` on writer, type-index,
+  and FTS connections, plus file/stream closes) (stack issue 2418).
+  - For a started engine, once all other worker threads have quiesced, the existing
+    maintenance thread runs final durable checkpoints and closes off the caller
+    thread (spawning no new thread). A positive `deadlineMs` returns `FLATSQL_E_BUSY`
+    (-6) promptly at the deadline even while a host `flatsql_io_sync` call is in
+    progress; remaining shutdown continues off-thread and retrying `flatsql_stop`
+    completes cleanly.
+  - `deadlineMs == 0` waits without a deadline; negative or `NaN` returns
+    `FLATSQL_E_ARG` (-1). An incomplete shutdown is never labeled `FLATSQL_OK`.
+  - While a stop has not completed, `flatsql_init` returns `FLATSQL_E_BUSY` (fencing
+    a new open on the instance) and mutating control calls return `FLATSQL_E_STOPPED`.
+- Rebuilt the reproducible Linux `wasm/flatsql.wasm` and docs demo assets.
+- The store format is unchanged.
+
 ## 3.12.26
 
 - A compaction's memory grows with a feed's objects, no longer with its rows
