@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `FlatSQL.close()` waits for a slow shutdown (stack issue 3729). It asked
+  `flatsql_stop` once with 5 s; since 3.12.27 a stop that takes longer answers
+  busy (-6) while it goes on, so `close()` rejected with "FlatSQL status -6"
+  and ended the workers in the middle of the final checkpoints. It now asks
+  again until the shutdown has ended, for 30 s at most, and then rejects with
+  status -6 and a text that says so.
+- The engine and the store format are unchanged.
+
 ## 3.12.27
 
 - `flatsql_stop(deadlineMs)` now accounts for every worker-thread join (`slowThread`,

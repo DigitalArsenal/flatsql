@@ -17,7 +17,9 @@
 //   4. Zero budget (flatsql_stop(0)) waits without a deadline under slow sync
 //      until durable checkpoints complete and returns FLATSQL_OK, after which
 //      flatsql_init on the same instance succeeds again.
-//   5. Incomplete stop followed by host termination + dropAll power-loss crash
+//   5. FlatSQL.close() under a sync so slow that the stop passes its own 5 s
+//      deadline waits for it (stack #3729): no error, every record on reopen.
+//   6. Incomplete stop followed by host termination + dropAll power-loss crash
 //      preserves every acknowledged CAT and OMM record on reopen (full SQL
 //      field readback, _signature, and byte-exact _data), and FlatSQL.close()
 //      rejects with FlatSQLError(-6) rather than labeling an incomplete stop OK.
@@ -507,7 +509,29 @@ try {
     }
   }
 
-  // ---- Phase 3: Public FlatSQL.close() surfaces E_BUSY under stalled sync + dropAll crash recovery preserves all acked rows ----
+  // ---- Phase 3: Public FlatSQL.close() waits for a stop that is slow but ends (stack #3729) ----
+  {
+    const fault = createFaultOverlay();
+    const db = await FlatSQL.open({ root, fault });
+    await db.ingest('CAT', batch3.catFrame, {
+      provider: 'celestrak', source: 'satcat', batch: 'b3', producer: 'peer-1', timestamp: 1700000003, signatures: [batch3.catSig],
+    });
+    fault.holdSync(true);
+    const release = setTimeout(() => fault.holdSync(false), 7000);
+    const t0 = performance.now();
+    try {
+      await db.close();
+    } finally {
+      clearTimeout(release);
+      fault.holdSync(false);
+    }
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed >= 6500 && elapsed < 20000, `FlatSQL.close() took ${elapsed.toFixed(0)} ms for a sync held 7 s`);
+    assert.equal(fault.stats().syncsInFlight, 0, 'no sync may remain in-flight after close()');
+    console.log(`PASS phase 3 (slow close): FlatSQL.close() waited ${elapsed.toFixed(0)} ms for a sync held 7 s`);
+  }
+
+  // ---- Phase 4: Public FlatSQL.close() surfaces E_BUSY under stalled sync + dropAll crash recovery preserves all acked rows ----
   {
     const fault = createFaultOverlay();
     const db = await FlatSQL.open({ root, fault });
@@ -530,7 +554,7 @@ try {
     const elapsed = performance.now() - t0;
     assert.ok(closeError instanceof FlatSQLError, `expected FlatSQLError from incomplete close, got ${closeError}`);
     assert.equal(closeError.status, -6, `expected status -6 (FLATSQL_E_BUSY), got ${closeError.status}`);
-    assert.ok(elapsed >= 4800 && elapsed < 10000, `FlatSQL.close() bounded stop elapsed ${elapsed.toFixed(0)} ms out of bounds`);
+    assert.ok(elapsed >= 29000 && elapsed < 45000, `FlatSQL.close() bounded stop elapsed ${elapsed.toFixed(0)} ms out of bounds`);
 
     // Simulate power loss after host terminated the workers following incomplete stop.
     fault.freeze();
@@ -543,7 +567,7 @@ try {
     } finally {
       await recovered.close();
     }
-    console.log(`PASS phase 3 (FlatSQL.close + dropAll recovery): close()->FlatSQLError(-6) in ${elapsed.toFixed(0)} ms, crash(dropAll) undone=${crash.pagesUndone} trunc=${crash.filesTruncated}, reopened all 3 CAT+OMM batches verbatim`);
+    console.log(`PASS phase 4 (FlatSQL.close + dropAll recovery): close()->FlatSQLError(-6) in ${elapsed.toFixed(0)} ms, crash(dropAll) undone=${crash.pagesUndone} trunc=${crash.filesTruncated}, reopened all 3 CAT+OMM batches verbatim`);
   }
 
   console.log(`PASS stop-deadline E2E in ${((performance.now() - started) / 1000).toFixed(1)} s`);
