@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.12.28
 
 - `FlatSQL.close()` waits for a slow shutdown (stack issue 3729). It asked
   `flatsql_stop` once with 5 s; since 3.12.27 a stop that takes longer answers
