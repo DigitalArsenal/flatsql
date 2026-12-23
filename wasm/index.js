@@ -46,6 +46,9 @@ export class FlatSQLError extends Error {
   constructor(status, message) { super(message || `FlatSQL status ${status}`); this.name = 'FlatSQLError'; this.status = status; }
 }
 function check(status) { if (status < 0) throw new FlatSQLError(status); return status; }
+// flatsql_stop answers busy (-6) at its deadline while the shutdown goes on in
+// the guest. close() asks again until it has ended, or gives up at the limit.
+const STOP_DEADLINE_MS = 5000, STOP_LIMIT_MS = 30000;
 async function load(url, integrity) {
   if (url.protocol === 'file:') {
     const { readFile } = await import('node:fs/promises');
@@ -301,7 +304,16 @@ export class FlatSQL {
     for (const operation of this.#active) operation.cancel();
     await Promise.allSettled([...this.#active].map(operation => operation.finish()));
     await Promise.all([...this.#active].map(operation => operation.completion));
-    try { if (!this.#host.faulted()) check(await this.#host.call('flatsql_stop', 5000)); }
+    try {
+      const began = performance.now();
+      let status = 0;
+      do {
+        if (this.#host.faulted()) return;
+        status = await this.#host.call('flatsql_stop', STOP_DEADLINE_MS);
+      } while (status === -6 && performance.now() - began < STOP_LIMIT_MS);
+      if (status === -6) throw new FlatSQLError(-6, `FlatSQL did not finish closing within ${STOP_LIMIT_MS / 1000} s; its last checkpoints were cut off`);
+      check(status);
+    }
     finally { await this.#host.close(); }
   }
 }

@@ -12,7 +12,10 @@ copy as described in `cpp/src/p4/FORMAT.md`. It is not a normal open mode.
 - `FlatSQL.open(options)` opens persistent host storage. Node `root` is a
   filesystem directory; browser `root` is an OPFS directory. Node without a
   root creates a temporary store. `close()` drains/cancels operations and stops
-  the engine. Close an instance before opening the same directory again.
+  the engine. Close an instance before opening the same directory again. A slow
+  shutdown is waited for, up to 30 s; past that `close()` rejects with status -6
+  and ends the engine. Records written since the last completed close may then
+  not survive a power loss.
 - `registerSchema({name, fileIdentifier, bfbs, ...})` registers a binary
   reflection schema. Type names are SQL identifiers, up to 64 characters; the
   file identifier is four bytes. Indexed extraction rules and full-text
