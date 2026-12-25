@@ -42,9 +42,9 @@ ExternalProject_Add(flatsql_host_flatc
     BUILD_BYPRODUCTS "${FLATSQL_HOST_FLATC_DIR}/flatc")
 set(FLATSQL_SDS_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated-sds")
 set(FLATSQL_SDS_HEADERS)
-foreach(SDS_TABLE FMB FCK FSG GJN QRP)
+foreach(SDS_TABLE FMB FCK FSG GJN QRP ENC FET)
     if(NOT EXISTS "${SDS_SCHEMA_DIR}/${SDS_TABLE}/main.fbs")
-        message(FATAL_ERROR "SDS 1.256.0 schema missing: ${SDS_SCHEMA_DIR}/${SDS_TABLE}/main.fbs")
+        message(FATAL_ERROR "SDS schema missing: ${SDS_SCHEMA_DIR}/${SDS_TABLE}/main.fbs")
     endif()
     set(SDS_HEADER "${FLATSQL_SDS_GENERATED_DIR}/${SDS_TABLE}/main_generated.h")
     add_custom_command(OUTPUT "${SDS_HEADER}"
@@ -82,6 +82,15 @@ if(NOT FLATSQL_SQLITE_SHA256_FOUND STREQUAL FLATSQL_SQLITE_SHA256)
     message(FATAL_ERROR "vendor/sqlite/sqlite3.c is not the SQLite 3.53.4 amalgamation "
         "(sha256 ${FLATSQL_SQLITE_SHA256_FOUND}, expected ${FLATSQL_SQLITE_SHA256})")
 endif()
+
+# The cryptography of encrypted records (src/sealed): files of BearSSL 0.6 and
+# mlkem-native 1.0.0, unmodified. Their own warnings are theirs.
+file(GLOB FLATSQL_BEARSSL_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bearssl/src/*.c")
+set(FLATSQL_CRYPTO_SOURCES ${FLATSQL_BEARSSL_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/src/sealed/kem.c")
+set(FLATSQL_CRYPTO_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bearssl/inc" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bearssl/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mlkem-native" "${CMAKE_CURRENT_SOURCE_DIR}/src/sealed")
+# FlatBuffers' own walk of a record's (encrypted) fields.
+set(FLATSQL_SEALED_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/sealed/sealed_record.cpp" "${FLATBUFFERS_SRC_DIR}/encryption.cpp")
 
 # The unified engine is the only buildable public implementation.
 if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
@@ -131,7 +140,11 @@ endif()
 list(FILTER FLATSQL_P4_SOURCES EXCLUDE REGEX "/src/p4/dag\\.cpp$")
 # The engine without host I/O: flatsql_p4 adds the native seven imports;
 # the fault tests supply their own.
+add_library(flatsql_crypto STATIC ${FLATSQL_CRYPTO_SOURCES})
+target_include_directories(flatsql_crypto PRIVATE ${FLATSQL_CRYPTO_INCLUDES})
+target_compile_options(flatsql_crypto PRIVATE -w)
 add_library(flatsql_p4_core OBJECT
+    ${FLATSQL_SEALED_SOURCES}
     ${FLATSQL_P4_SOURCES}
     src/geo_functions.cpp
     src/geo_geometry.cpp
@@ -146,13 +159,14 @@ add_library(flatsql_p4_core OBJECT
     ${FLATBUFFERS_SRC_DIR}/util.cpp
     ${FLATBUFFERS_SRC_DIR}/options.cpp
 )
+target_include_directories(flatsql_p4_core PRIVATE ${FLATSQL_CRYPTO_INCLUDES})
 target_include_directories(flatsql_p4_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${FLATBUFFERS_INCLUDE_DIR}
     ${SQLITE_DIR}
 )
 flatsql_p4_use_sds(flatsql_p4_core)
-target_link_libraries(flatsql_p4_core PUBLIC sqlite3_p4 Threads::Threads)
+target_link_libraries(flatsql_p4_core PUBLIC sqlite3_p4 flatsql_crypto Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(flatsql_p4_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -164,7 +178,7 @@ function(flatsql_p4_dag_object target)
         ${SQLITE_DIR}
     )
     flatsql_p4_use_sds(${target})
-    target_link_libraries(${target} PUBLIC sqlite3_p4 Threads::Threads)
+    target_link_libraries(${target} PUBLIC sqlite3_p4 flatsql_crypto Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
@@ -176,7 +190,7 @@ target_include_directories(flatsql PUBLIC
     ${FLATBUFFERS_INCLUDE_DIR}
     ${SQLITE_DIR}
 )
-target_link_libraries(flatsql PUBLIC sqlite3_p4 Threads::Threads)
+target_link_libraries(flatsql PUBLIC sqlite3_p4 flatsql_crypto Threads::Threads)
 # Tests: cpp/tests/p4 (and the SQL surface's engine tests in cpp/tests/p4sql;
 # its fake reader builds only its own fake target).
 file(GLOB FLATSQL_P4_TEST_SOURCES CONFIGURE_DEPENDS
@@ -203,10 +217,11 @@ if(FLATSQL_P4_TEST_SOURCES)
         ${FLATBUFFERS_SRC_DIR}/file_manager.cpp
         ${FLATBUFFERS_SRC_DIR}/file_name_manager.cpp)
     flatsql_p4_use_sds(flatsql_p4_test)
-    target_link_libraries(flatsql_p4_test PRIVATE sqlite3_p4 Threads::Threads)
+    target_link_libraries(flatsql_p4_test PRIVATE sqlite3_p4 flatsql_crypto Threads::Threads)
     target_include_directories(flatsql_p4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${FLATBUFFERS_INCLUDE_DIR} ${SQLITE_DIR})
-    target_include_directories(flatsql_p4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/src/p4)
+    target_include_directories(flatsql_p4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/src/p4
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bearssl/inc)
     target_compile_definitions(flatsql_p4_test PRIVATE
         FLATSQL_REPLAY_NATIVE_IO=1
         FLATSQL_SCHEMA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/p4/schemas")
@@ -222,7 +237,7 @@ if(FLATSQL_P4_TEST_SOURCES)
         ${FLATBUFFERS_SRC_DIR}/file_manager.cpp
         ${FLATBUFFERS_SRC_DIR}/file_name_manager.cpp)
     flatsql_p4_use_sds(flatsql_p4_fault_test)
-    target_link_libraries(flatsql_p4_fault_test PRIVATE sqlite3_p4 Threads::Threads)
+    target_link_libraries(flatsql_p4_fault_test PRIVATE sqlite3_p4 flatsql_crypto Threads::Threads)
     target_include_directories(flatsql_p4_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${FLATBUFFERS_INCLUDE_DIR} ${SQLITE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
         ${CMAKE_CURRENT_SOURCE_DIR}/src/p4 ${CMAKE_CURRENT_SOURCE_DIR}/test)
@@ -241,7 +256,7 @@ if(FLATSQL_P4_TEST_SOURCES)
         ${FLATBUFFERS_SRC_DIR}/file_manager.cpp
         ${FLATBUFFERS_SRC_DIR}/file_name_manager.cpp)
     flatsql_p4_use_sds(flatsql_p4_collide_test)
-    target_link_libraries(flatsql_p4_collide_test PRIVATE sqlite3_p4 Threads::Threads)
+    target_link_libraries(flatsql_p4_collide_test PRIVATE sqlite3_p4 flatsql_crypto Threads::Threads)
     target_include_directories(flatsql_p4_collide_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${FLATBUFFERS_INCLUDE_DIR} ${SQLITE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
         ${CMAKE_CURRENT_SOURCE_DIR}/src/p4)

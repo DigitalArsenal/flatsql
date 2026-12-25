@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.12.29
+
+- Encrypted records (stack issue 829). A record of any type can be stored
+  encrypted for 1 to 64 readers, in the format of SDS `$FET`: X25519 with
+  ML-KEM-768, AES-256-GCM and an ML-DSA-65 signature. Such a record is of a type
+  of its own (`EPM_SEALED`, file identifier `#EPM`), beside the type in the clear.
+- `query(request, {readerKeys})` reads, filters, sorts and searches the records
+  encrypted for one of the keys as if they were in the clear. Without a key their
+  encrypted fields are NULL. Nothing decrypted is stored or indexed.
+- New: `sealRecord`, `openRecord` and `inspectRecord`; natively
+  `flatsql_sealed_record` and the request flag `FLATSQL_SLOT_KEYED`.
+- Text search covers fields marked `(encrypted)` of records in the clear.
+- The store format is unchanged. SDS 1.384.0, FlatBuffers `ef8c5551`.
+
 ## 3.12.28
 
 - `FlatSQL.close()` waits for a slow shutdown (stack issue 3729). It asked

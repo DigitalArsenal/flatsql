@@ -19,7 +19,7 @@ bash scripts/ci-e2e.sh --wasm-only
 npm run test:browser
 ```
 
-FlatBuffers is pinned to `8af3053eb8400de4a0a654805b8257e93fae3a8e`.
+FlatBuffers is pinned to `ef8c55514ba5fe552cb67e1c1679a54118019ec8`.
 The browser E2E uses Chromium headless shell and the identical packaged WASM.
 It tests Pages-style isolation, binary ingest, spatial filtering/projection,
 persistent reopen/reload, clear, mobile layout, and the homepage iframe.

@@ -19,6 +19,7 @@ typedef struct P4SqlRequest {
     const uint8_t* params; uint32_t paramsLen;   /* RB1 params: u32 n, then n cells */
     uint32_t flags;                              /* FLATSQL_SLOT_RAW | FLATSQL_SLOT_SANDBOX */
     uint64_t maxResultRows, maxResultBytes;      /* 0 = none */
+    const uint8_t* keys; uint32_t keysLen;
 } P4SqlRequest;
 int32_t p4sql_global_init(void);
 int32_t p4sql_lane_init(P4Lane* lane);

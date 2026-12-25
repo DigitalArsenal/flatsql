@@ -59,7 +59,11 @@ if(FLATSQL_P4SQL_WASM_PRESENT)
     list(FILTER FLATSQL_P4_WASM_SOURCES EXCLUDE REGEX "/p4sql_weak\\.cpp$")
 endif()
 set(FLATSQL_P4_WASM_ENTRY "${CMAKE_CURRENT_SOURCE_DIR}/src/p4/capi_wasm.cpp")
+add_library(flatsql_crypto_wasm STATIC ${FLATSQL_CRYPTO_SOURCES})
+target_include_directories(flatsql_crypto_wasm PRIVATE ${FLATSQL_CRYPTO_INCLUDES})
+target_compile_options(flatsql_crypto_wasm PRIVATE ${FLATSQL_P4_WASM_FLAGS} -w)
 add_library(flatsql_p4_wasm OBJECT
+    ${FLATSQL_SEALED_SOURCES}
     ${FLATSQL_P4_WASM_SOURCES}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/geo_functions.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/geo_geometry.cpp
@@ -72,13 +76,14 @@ add_library(flatsql_p4_wasm OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/src/record_search.cpp
     ${FLATBUFFERS_SRC_DIR}/reflection.cpp
 )
+target_include_directories(flatsql_p4_wasm PRIVATE ${FLATSQL_CRYPTO_INCLUDES})
 target_include_directories(flatsql_p4_wasm PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${FLATBUFFERS_INCLUDE_DIR}
 )
 target_compile_options(flatsql_p4_wasm PRIVATE ${FLATSQL_P4_WASM_FLAGS} -Wall -Wextra -Wno-unused-parameter)
 flatsql_p4_use_sds(flatsql_p4_wasm)
-target_link_libraries(flatsql_p4_wasm PUBLIC sqlite3_p4_wasm)
+target_link_libraries(flatsql_p4_wasm PUBLIC sqlite3_p4_wasm flatsql_crypto_wasm)
 
 # Shared memory imported as env.memory, shared, at most 65536 pages (4 GiB).
 # The initial size is the smallest memory a host may pass; a host grows the
@@ -126,6 +131,7 @@ if(FLATSQL_P4_WASM_TEST_SOURCES)
     target_compile_options(flatsql_p4_wasm_testutil PRIVATE ${FLATSQL_P4_WASM_FLAGS} -w)
     add_executable(flatsql_p4_test_wasm ${FLATSQL_P4_WASM_ENTRY} ${FLATSQL_P4_WASM_TEST_SOURCES})
     target_include_directories(flatsql_p4_test_wasm PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bearssl/inc
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
         ${CMAKE_CURRENT_SOURCE_DIR}/src/p4
         ${SQLITE_DIR}

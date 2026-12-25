@@ -22,6 +22,7 @@
 
 #include "flatsql/flatsql.h"
 #include "flatsql/p4sql/p4sql.h"
+#include "flatsql/sealed_record.h"
 
 namespace flatsql {
 namespace p4sql {
@@ -136,7 +137,8 @@ struct Column {
 bool schemaColumns(const std::string& type, const uint8_t* bfbs, size_t n, std::vector<Column>* out,
                     std::string* err);
 // Format 1's value of column `c` in a record payload (no size prefix).
-void resultColumn(sqlite3_context* ctx, const Column& c, const uint8_t* data, size_t n);
+// NULL for a value `hidden` covers.
+void resultColumn(sqlite3_context* ctx, const Column& c, const uint8_t* data, size_t n, const sealed::Hidden* hidden);
 // The record payload format 1 stores: `d` without a 4-byte size prefix when
 // it carries one in front of the type's file identifier.
 void payloadOf(const uint8_t fid[4], const uint8_t* d, size_t n, const uint8_t** p, size_t* len);
@@ -150,6 +152,9 @@ struct TypeEntry {
     uint8_t fid[4] = {0, 0, 0, 0};
     uint64_t bound = 0;               // A18
     std::vector<Column> cols;
+    const uint8_t* bfbs = nullptr;    // valid for the running statement
+    size_t bfbsLen = 0;
+    bool sealed() const { return sealed::sealedType(fid); }
     int col0 = -1, col1 = -1;         // schema column mapped to COL0 (int) / COL1 (text), or -1
 };
 
@@ -161,6 +166,7 @@ struct Stmt {
     uint64_t vmSteps = 0;
     LaneArena* arena = nullptr;         // bound for a sandboxed statement
     uint64_t arenaFailures = 0;         // the arena's failures when it was bound
+    sealed::ReaderKeys keys;            // of this statement only
     // An allocation of this statement failed against the sandbox heap cap.
     bool capTripped() const { return arena && arena->failures() > arenaFailures; }
     void raise(int32_t st, const std::string& msg) {

@@ -31,6 +31,7 @@
 #include <memory>
 
 #include "internal.h"
+#include "flatsql/record_search.h"
 
 namespace flatsql {
 namespace p4sql {
@@ -100,11 +101,18 @@ int32_t loadTypes(LaneState* ls, std::string* err) {
         if (!ti.name || allZero(ti.fid) || !ti.bfbsLen) continue;
         const std::string key = lower(ti.name);
         auto cached=ls->types.find(key);
-        if(cached!=ls->types.end()) { cached->second.bound=ti.a18Bound; continue; }
+        if(cached!=ls->types.end()) {
+            cached->second.bound=ti.a18Bound;
+            cached->second.bfbs=ti.bfbs;
+            cached->second.bfbsLen=ti.bfbsLen;
+            continue;
+        }
         TypeEntry t;
         t.name = ti.name;
         std::memcpy(t.fid, ti.fid, 4);
         t.bound = ti.a18Bound;
+        t.bfbs = ti.bfbs;
+        t.bfbsLen = ti.bfbsLen;
         std::string e;
         if(!schemaColumns(t.name, ti.bfbs, ti.bfbsLen, &t.cols, &e)) {
             if(p4_report_hidden_once(ls->lane,ti.name))
@@ -234,6 +242,8 @@ int relBestIndex(sqlite3_vtab* v, sqlite3_index_info* info) {
     std::string plan;
     int argc = 0;
     double rows = vt->t->bound ? double(vt->t->bound) : 1e6;
+    // With a reader's key the indexes do not hold what the rows show.
+    const bool keyed = vt->t->sealed() && vt->ls->cur && !vt->ls->cur->keys.empty();
     for (int i = 0; i < info->nConstraint; i++) {
         const auto& c = info->aConstraint[i];
         if (!c.usable) continue;
@@ -250,7 +260,7 @@ int relBestIndex(sqlite3_vtab* v, sqlite3_index_info* info) {
         else if (col >= 0 && col == vt->t->col1 && op == '=') target = 'B';
         else if (col == vt->meta(kSource) && op == '=') target = 'R';
         else if (col == vt->meta(kCid) && op == '=' && std::strcmp(sqlite3_vtab_collation(info,i),"BINARY")==0) target = 'C';
-        if (!target) continue;
+        if (!target || (keyed && std::strchr("EAB", target))) continue;
         info->aConstraintUsage[i].argvIndex = ++argc;
         info->aConstraintUsage[i].omit = search ? 1 : 0;
         plan += target;
@@ -269,6 +279,7 @@ int relBestIndex(sqlite3_vtab* v, sqlite3_index_info* info) {
     }
     bool hydrate = colUsed(info->colUsed, vt->meta(kData));
     for (int i = 0; i < vt->ns && !hydrate; i++) hydrate = colUsed(info->colUsed, i);
+    if (keyed) hydrate |= colUsed(info->colUsed, vt->meta(kEpoch)) || plan.find('F') != std::string::npos;
     if (hydrate) flags |= kPlanHydrate;
     if (colUsed(info->colUsed, vt->meta(kSource))) flags |= kPlanTags;
     // No constraint, no order and no column read (COUNT(*) of a type): the
@@ -284,9 +295,67 @@ int relBestIndex(sqlite3_vtab* v, sqlite3_index_info* info) {
 }
 
 // ---- cursors ----------------------------------------------------------------
+// A full-text search over opened records: the store's index holds none of
+// their encrypted text, so each record is indexed in memory and matched by the
+// same FTS5.
+class OpenedSearch {
+public:
+    ~OpenedSearch() {
+        sqlite3_finalize(add_);
+        sqlite3_finalize(find_);
+        sqlite3_finalize(clear_);
+        sqlite3_close(db_);
+    }
+    bool prepare(const std::string& term) {
+        return sqlite3_open_v2(":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr) == SQLITE_OK &&
+               sqlite3_exec(db_, "CREATE VIRTUAL TABLE fts USING fts5(t)", nullptr, nullptr, nullptr) == SQLITE_OK &&
+               sqlite3_prepare_v2(db_, "INSERT INTO fts(rowid, t) VALUES(1,?1)", -1, &add_, nullptr) == SQLITE_OK &&
+               sqlite3_prepare_v2(db_, "SELECT 1 FROM fts WHERE fts MATCH ?1", -1, &find_, nullptr) == SQLITE_OK &&
+               sqlite3_prepare_v2(db_, "DELETE FROM fts", -1, &clear_, nullptr) == SQLITE_OK &&
+               sqlite3_bind_text(find_, 1, term.data(), int(term.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+    }
+    // 1 the text matches, 0 it does not, -1 the search is not valid.
+    int match(const std::string& text) {
+        sqlite3_bind_text(add_, 1, text.data(), int(text.size()), SQLITE_STATIC);
+        const int added = sqlite3_step(add_);
+        sqlite3_reset(add_);
+        const int found = sqlite3_step(find_);
+        sqlite3_reset(find_);
+        const int cleared = sqlite3_step(clear_);
+        sqlite3_reset(clear_);
+        if (added != SQLITE_DONE || cleared != SQLITE_DONE) return -1;
+        return found == SQLITE_ROW ? 1 : found == SQLITE_DONE ? 0 : -1;
+    }
+
+private:
+    sqlite3* db_ = nullptr;
+    sqlite3_stmt *add_ = nullptr, *find_ = nullptr, *clear_ = nullptr;
+};
+
 struct RelCursor : sqlite3_vtab_cursor {
     RelVtab* vt = nullptr;
     RelScan scan;
+    std::unique_ptr<OpenedSearch> search;
+    // The current row of an encrypted type.
+    bool viewed = false, isOpen = false;
+    sealed::Frame parts;
+    std::vector<uint8_t> opened;   // the plain record behind its length
+    ~RelCursor() { forget(); }
+    void forget() {
+        if (!opened.empty()) sealed::wipe(opened.data(), opened.size());
+        opened.clear();
+        viewed = isOpen = false;
+    }
+    // Reads the row's trailer and opens the record if the statement has a key.
+    void view() {
+        if (viewed) return;
+        viewed = true;
+        const P4Row& r = scan.row();
+        const TypeEntry& t = *vt->t;
+        if (!r.data || sealed::parse(t.fid, r.data, r.dataLen, &parts)) { parts = sealed::Frame(); return; }
+        const Stmt* st = vt->ls->cur;
+        isOpen = st && !st->keys.empty() && sealed::open(parts, st->keys, t.bfbs, t.bfbsLen, &opened);
+    }
 };
 
 Stmt* stmtOf(RelVtab* vt) { return vt->ls->cur; }
@@ -377,10 +446,40 @@ int32_t currentSpec(RelVtab* vt, const RelSpec** out, std::string* err) {
     return 1;
 }
 
+// Moves on to the next row an opened-record search keeps.
+int skipUnmatched(RelCursor* c) {
+    while (c->search && !c->scan.eof()) {
+        c->view();
+        const P4Row& r = c->scan.row();
+        const TypeEntry& t = *c->vt->t;
+        std::string text, id(reinterpret_cast<const char*>(t.fid), 4);
+        bool readable;
+        if (c->isOpen) {
+            id[0] = '$';
+            readable = reflectedRecordSearchText(t.bfbs, t.bfbsLen, id, c->opened.data(), c->opened.size(), text, nullptr);
+        } else {
+            std::vector<uint8_t> framed(4 + size_t(r.dataLen));
+            for (int i = 0; i < 4; i++) framed[size_t(i)] = uint8_t(r.dataLen >> (8 * i));
+            if (r.dataLen) std::memcpy(framed.data() + 4, r.data, r.dataLen);
+            readable = reflectedRecordSearchText(t.bfbs, t.bfbsLen, id, framed.data(), framed.size(), text, nullptr);
+        }
+        const int hit = readable ? c->search->match(text) : 0;
+        if (!text.empty()) sealed::wipe(&text[0], text.size());
+        if (hit < 0) return fail(c, FLATSQL_E_SQL, "invalid full-text search");
+        if (hit) return SQLITE_OK;
+        c->forget();
+        const int32_t rc = c->scan.next();
+        if (rc < 0) return fail(c, rc, "reader cursor failed");
+    }
+    return SQLITE_OK;
+}
+
 int relFilter(sqlite3_vtab_cursor* cur, int idxNum, const char* idxStr, int argc, sqlite3_value** argv) {
     RelCursor* c = static_cast<RelCursor*>(cur);
     RelVtab* vt = c->vt;
     c->scan.close();
+    c->forget();
+    c->search.reset();
     const RelSpec* rel = nullptr;
     std::string err;
     const int32_t found = currentSpec(vt, &rel, &err);
@@ -503,16 +602,22 @@ int relFilter(sqlite3_vtab_cursor* cur, int idxNum, const char* idxStr, int argc
 
     args.seqAfter = seq.after;
     args.seqThrough = seq.through == INT64_MAX ? 0 : seq.through;
+    if (!args.search.empty() && vt->t->sealed() && vt->ls->cur && !vt->ls->cur->keys.empty()) {
+        c->search.reset(new OpenedSearch());
+        if (!c->search->prepare(args.search)) return fail(c, FLATSQL_E_SQL, "full-text search unavailable");
+        args.search.clear();
+    }
     const int32_t rc = c->scan.open(vt->ls, *vt->t, *rel, args);
     if (rc < 0) return fail(c, rc, "reader cursor failed");
-    return SQLITE_OK;
+    return skipUnmatched(c);
 }
 
 int relNext(sqlite3_vtab_cursor* cur) {
     RelCursor* c = static_cast<RelCursor*>(cur);
+    c->forget();
     const int32_t rc = c->scan.next();
     if (rc < 0) return fail(c, rc, "reader cursor failed");
-    return SQLITE_OK;
+    return skipUnmatched(c);
 }
 
 int relEof(sqlite3_vtab_cursor* cur) { return static_cast<RelCursor*>(cur)->scan.eof() ? 1 : 0; }
@@ -527,7 +632,25 @@ int relColumn(sqlite3_vtab_cursor* cur, sqlite3_context* ctx, int i) {
     const P4Row& r = c->scan.row();
     const uint8_t* p = nullptr;
     size_t n = 0;
-    if (i < vt->ns || i == vt->meta(kData)) {
+    const sealed::Hidden* hidden = nullptr;
+    if (vt->t->sealed() && (i < vt->ns || i == vt->meta(kData) || i == vt->meta(kEpoch))) {
+        if (!r.data && r.len > 0 && i != vt->meta(kEpoch)) {
+            sqlite3_result_error(ctx, "flatsql_p4: record bytes not read (plan without hydration)", -1);
+            return SQLITE_ERROR;
+        }
+        c->view();
+        if (c->isOpen) {
+            p = c->opened.data() + 4;
+            n = c->opened.size() - 4;
+        } else if (i == vt->meta(kData)) {
+            p = r.data;
+            n = r.dataLen;
+        } else {
+            p = c->parts.record;
+            n = c->parts.recordLen;
+            hidden = &c->parts.hidden;
+        }
+    } else if (i < vt->ns || i == vt->meta(kData)) {
         if (!r.data && r.len > 0) {
             sqlite3_result_error(ctx, "flatsql_p4: record bytes not read (plan without hydration)", -1);
             return SQLITE_ERROR;
@@ -535,7 +658,7 @@ int relColumn(sqlite3_vtab_cursor* cur, sqlite3_context* ctx, int i) {
         payloadOf(vt->t->fid, r.data, r.dataLen, &p, &n);
     }
     if (i < vt->ns) {
-        resultColumn(ctx, vt->t->cols[size_t(i)], p, n);
+        resultColumn(ctx, vt->t->cols[size_t(i)], p, n, hidden);
         return SQLITE_OK;
     }
     switch (i - vt->ns) {
@@ -557,7 +680,16 @@ int relColumn(sqlite3_vtab_cursor* cur, sqlite3_context* ctx, int i) {
             break;
         case kTs: sqlite3_result_int64(ctx, r.ts); break;
         case kEpoch:
-            if (r.hasEpoch) sqlite3_result_int64(ctx, r.epoch);
+            if (c->isOpen) {
+                int64_t at = 0;
+                int32_t has;
+                {
+                    EngineCall ec;
+                    has = p4_record_epoch(vt->ls->lane, vt->t->name.c_str(), c->opened.data(), uint32_t(c->opened.size()), &at);
+                }
+                if (has) sqlite3_result_int64(ctx, at);
+                else sqlite3_result_null(ctx);
+            } else if (r.hasEpoch) sqlite3_result_int64(ctx, r.epoch);
             else sqlite3_result_null(ctx);
             break;
         case kProducer:

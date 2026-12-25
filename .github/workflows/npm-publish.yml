@@ -41,7 +41,7 @@ jobs:
       - name: Fetch pinned FlatBuffers
         run: |
           git clone --no-checkout https://github.com/DigitalArsenal/flatbuffers.git "$FLATBUFFERS_DIR"
-          git -C "$FLATBUFFERS_DIR" checkout 8af3053eb8400de4a0a654805b8257e93fae3a8e
+          git -C "$FLATBUFFERS_DIR" checkout ef8c55514ba5fe552cb67e1c1679a54118019ec8
       - name: Install pinned wasi-sdk 30
         run: |
           curl -fsSL -o /tmp/wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-30/wasi-sdk-30.0-x86_64-linux.tar.gz

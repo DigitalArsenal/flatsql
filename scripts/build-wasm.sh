@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 : "${FLATBUFFERS_DIR:?Set FLATBUFFERS_DIR to the pinned FlatBuffers checkout}"
-[[ "$(git -C "$FLATBUFFERS_DIR" rev-parse HEAD)" == 8af3053eb8400de4a0a654805b8257e93fae3a8e ]]
+[[ "$(git -C "$FLATBUFFERS_DIR" rev-parse HEAD)" == ef8c55514ba5fe552cb67e1c1679a54118019ec8 ]]
 if [[ "${1:-}" == --linux ]]; then
   case "$(uname -m)" in
     arm64|aarch64) arch=arm64; sha=6f2977942308d91b0123978da3c6a0d6fce780994b3b020008c617e26764ea40 ;;
