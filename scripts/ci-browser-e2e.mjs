@@ -7,7 +7,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { FlatcRunner } from 'flatc-wasm/runner';
 const converter=await FlatcRunner.init();
 const qrpSource=fs.readFileSync(new URL('../node_modules/spacedatastandards.org/schema/QRP/main.fbs',import.meta.url),'utf8');
@@ -113,6 +113,27 @@ const rawQuery=converter.generateBinary({entry:'QRP.fbs',files:{'QRP.fbs':qrpSou
    }finally{await db.close();}
  })()`);
  assert.equal(cleared,0);
+ // Encrypted records in the browser: written for one reader, read with that reader's key only.
+ const epmSource=fs.readFileSync(new URL('../node_modules/spacedatastandards.org/schema/EPM/main.fbs',import.meta.url),'utf8');
+ converter.mountFile('/schemas/EPM.fbs',epmSource);converter.mountFile('/out/.keep','');
+ assert.equal(converter.runCommand(['--binary','--schema','-o','/out','/schemas/EPM.fbs']).code,0);
+ const epmFrame=converter.generateBinary({entry:'EPM.fbs',files:{'EPM.fbs':epmSource}},JSON.stringify({DN:'Zoe Quill',KEYS:[{PUBLIC_KEY:'a1b2'}]}),{sizePrefix:true,strictJson:true});
+ const epmQuery=converter.generateBinary({entry:'QRP.fbs',files:{'QRP.fbs':qrpSource}},JSON.stringify({SQL:"SELECT _data FROM EPM_SEALED WHERE DN='Zoe Quill'",REPRESENTATION:'FlatBuffer'}),{sizePrefix:true,strictJson:true});
+ const jwk=(key,field)=>Buffer.from(key.export({format:'jwk'})[field],'base64url');
+ const x=generateKeyPairSync('x25519'),m=generateKeyPairSync('ml-kem-768');
+ const list=b=>JSON.stringify(Array.from(b));
+ assert.deepEqual(await evaluate(`(async()=>{
+   const {FlatSQL}=await import('/flatsql/assets/unified/api.mjs');
+   const bytes=a=>new Uint8Array(a),frame=bytes(${list(epmFrame)}),query=bytes(${list(epmQuery)});
+   const db=await FlatSQL.open({backend:'memory'});
+   try {
+     await db.registerSchema({name:'EPM_SEALED',fileIdentifier:'#EPM',bfbs:bytes(${list(converter.readFile('/out/EPM.bfbs'))})});
+     const sealed=await db.sealRecord('EPM_SEALED',frame,{readers:[bytes(${list(Buffer.concat([jwk(x.publicKey,'x'),jwk(m.publicKey,'pub')]))})],signerKeyId:new Uint8Array(32),sign:()=>new Uint8Array(3309)});
+     await db.ingest('EPM_SEALED',sealed);
+     const mine=await db.execute(query,{records:true,readerKeys:[bytes(${list(Buffer.concat([jwk(x.privateKey,'d'),jwk(m.privateKey,'priv')]))})]});
+     return [(await db.execute(query,{records:true})).length,mine.length===frame.length&&mine.every((b,i)=>b===frame[i])];
+   }finally{await db.close();}
+ })()`),[0,true]);
  await evaluate("document.getElementById('recordCount').value=3;document.getElementById('binarySql').value='SELECT _rowid, geo_contains(_data,2,2), geo_area_geom(_data), geo_length_geom(_data) FROM GJN';document.getElementById('btnBinaryIngest').click()");
  await wait(`(${status}).startsWith('Generated · 3 GJN')`,'binary ingest');
  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('tbody tr')).map(r=>Array.from(r.cells).map(c=>c.textContent))"),[['1','1','96','0'],['2','0','0','0'],['3','0','0','111.19492664455873']]);
@@ -151,7 +172,7 @@ const rawQuery=converter.generateBinary({entry:'QRP.fbs',files:{'QRP.fbs':qrpSou
  assert.equal(await evaluate("document.getElementById('btnBinaryIngest').disabled"),true);
  await evaluate("document.getElementById('typeSearch').value='';document.getElementById('typeSearch').dispatchEvent(new Event('input'))");
  await wait("!document.getElementById('btnBinaryIngest').disabled",'clear filter');
- assert.equal(await evaluate("document.getElementById('datasetSelect').options.length"),286);
+ assert.equal(await evaluate("document.getElementById('datasetSelect').options.length"),357);
  // Exercise every catalog entry through the real picker, generator worker,
  // binary ingest and SQL count, including nested/required fields and int64s.
  const allTypes=await evaluate("Array.from(document.getElementById('datasetSelect').options,o=>o.value)");

@@ -380,9 +380,11 @@ std::string TypeConfig::parse(const uint8_t* data, size_t len) {
         schema_ = reflection::GetSchema(bfbs_.data());
         if (!schema_->root_table()) return "config: BFBS has no root table";
         if (schema_->file_ident() && schema_->file_ident()->size() == 4 &&
-            std::memcmp(schema_->file_ident()->c_str(), fid_, 4) != 0)
+            (std::memcmp(schema_->file_ident()->c_str() + 1, fid_ + 1, 3) != 0 ||
+             schema_->file_ident()->c_str()[0] != (sealed::sealedType(fid_) ? '$' : char(fid_[0]))))
             return "config: BFBS file identifier differs from fid";
     }
+    if (sealed::sealedType(fid_) && !schema_) return "config: encrypted records need the BFBS of their standard";
     return compile(rules_);
 }
 
@@ -563,6 +565,18 @@ std::string TypeConfig::compile(const std::string& rules) {
 int32_t TypeConfig::checkFrame(const uint8_t* frame, size_t len) const {
     if (len < 12 || len - 4 > maxFrame_) return kRejFrameSize;
     if (getU32(frame) != len - 4) return kRejFrameSize;
+    if (sealed::sealedType(fid_)) {
+        if (std::memcmp(frame + 8, fid_, 4) != 0) return kRejFid;
+        sealed::Frame f;
+        if (sealed::parse(fid_, frame + 4, len - 4, &f)) return kRejSealed;
+        // Ciphertext never stands where structure does, so the record is
+        // verified like one in the clear.
+        if ((flags_ & kVerifyBfbs) &&
+            !flatbuffers::VerifySizePrefixed(*schema_, *schema_->root_table(), frame, 4 + f.recordLen, 64, 1000000) &&
+            !flatbuffers::Verify(*schema_, *schema_->root_table(), f.record, f.recordLen, 64, 1000000))
+            return kRejVerify;
+        return 0;
+    }
     // The record is a bare FlatBuffer, or one stored with its own size
     // prefix (frameRootOffset, §39).
     const size_t root = frameRootOffset(frame, len, fid_);
@@ -583,9 +597,9 @@ int32_t TypeConfig::checkFrame(const uint8_t* frame, size_t len) const {
     return 0;
 }
 
-bool TypeConfig::leaf(const uint8_t* root, const Path& p, const uint8_t** table,
+bool TypeConfig::leaf(const Root& root, const Path& p, const uint8_t** table,
                       const Step** last) const {
-    const flatbuffers::Table* t = flatbuffers::GetRoot<flatbuffers::Table>(root);
+    const flatbuffers::Table* t = flatbuffers::GetRoot<flatbuffers::Table>(root.at);
     for (size_t i = 0; i + 1 < p.steps.size(); i++) {
         const Step& st = p.steps[i];
         if (st.first) {
@@ -601,10 +615,10 @@ bool TypeConfig::leaf(const uint8_t* root, const Path& p, const uint8_t** table,
     }
     *table = reinterpret_cast<const uint8_t*>(t);
     *last = &p.steps.back();
-    return true;
+    return !root.hides(t->GetAddressOf((*last)->voffset));
 }
 
-bool TypeConfig::present(const uint8_t* root, const Path& p) const {
+bool TypeConfig::present(const Root& root, const Path& p) const {
     const uint8_t* tb;
     const Step* st;
     if (!leaf(root, p, &tb, &st)) return false;
@@ -612,14 +626,14 @@ bool TypeConfig::present(const uint8_t* root, const Path& p) const {
     return t->GetPointer<const flatbuffers::Table*>(st->voffset) != nullptr;
 }
 
-bool TypeConfig::readString(const uint8_t* root, const Path& p, const uint8_t** s,
+bool TypeConfig::readString(const Root& root, const Path& p, const uint8_t** s,
                             size_t* n) const {
     const uint8_t* tb;
     const Step* st;
     if (!leaf(root, p, &tb, &st) || st->baseType != reflection::String) return false;
     const auto* t = reinterpret_cast<const flatbuffers::Table*>(tb);
     const auto* str = t->GetPointer<const flatbuffers::String*>(st->voffset);
-    if (!str) return false;
+    if (!str || root.hides(str->data())) return false;
     *s = reinterpret_cast<const uint8_t*>(str->data());
     *n = str->size();
     return true;
@@ -641,7 +655,7 @@ int64_t floorToI64(double v) {
 }
 }  // namespace
 
-bool TypeConfig::readI64(const uint8_t* root, const Path& p, int64_t* v) const {
+bool TypeConfig::readI64(const Root& root, const Path& p, int64_t* v) const {
     const uint8_t* tb;
     const Step* st;
     if (!leaf(root, p, &tb, &st)) return false;
@@ -661,7 +675,7 @@ bool TypeConfig::readI64(const uint8_t* root, const Path& p, int64_t* v) const {
     }
 }
 
-bool TypeConfig::readU64(const uint8_t* root, const Path& p, uint64_t* v) const {
+bool TypeConfig::readU64(const Root& root, const Path& p, uint64_t* v) const {
     const uint8_t* tb;
     const Step* st;
     if (!leaf(root, p, &tb, &st)) return false;
@@ -677,7 +691,7 @@ bool TypeConfig::readU64(const uint8_t* root, const Path& p, uint64_t* v) const 
     return true;
 }
 
-bool TypeConfig::readF64(const uint8_t* root, const Path& p, double* v) const {
+bool TypeConfig::readF64(const Root& root, const Path& p, double* v) const {
     const uint8_t* tb;
     const Step* st;
     if (!leaf(root, p, &tb, &st)) return false;
@@ -696,7 +710,7 @@ bool TypeConfig::readF64(const uint8_t* root, const Path& p, double* v) const {
     return true;
 }
 
-bool TypeConfig::readEnumName(const uint8_t* root, const Path& p, const uint8_t** s, size_t* n,
+bool TypeConfig::readEnumName(const Root& root, const Path& p, const uint8_t** s, size_t* n,
                               uint8_t* scratch, size_t scratchLen) const {
     int64_t value;
     if (!readI64(root, p, &value)) return false;
@@ -729,7 +743,12 @@ void TypeConfig::extract(const uint8_t* frame, size_t len, Extracted* out, uint8
     *out = Extracted();
     if (!schema_ || len < 12) return;
     // The FlatBuffer after the frame's size prefix (and the record's own, §39).
-    const uint8_t* root = frame + frameRootOffset(frame, len, fid_);
+    Root root{frame + frameRootOffset(frame, len, fid_), nullptr};
+    sealed::Frame parts;
+    if (sealed::sealedType(fid_) && frame[8] == fid_[0]) {
+        if (sealed::parse(fid_, frame + 4, len - 4, &parts)) return;
+        root.hidden = &parts.hidden;
+    }
     size_t used = 0;
     auto take = [&](size_t n) -> uint8_t* {
         if (used + n > scratchLen) return nullptr;

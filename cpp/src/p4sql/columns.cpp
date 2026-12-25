@@ -156,7 +156,7 @@ size_t widthOf(ColKind k) {
 
 }  // namespace
 
-void resultColumn(sqlite3_context* ctx, const Column& c, const uint8_t* data, size_t n) {
+void resultColumn(sqlite3_context* ctx, const Column& c, const uint8_t* data, size_t n, const sealed::Hidden* hidden) {
     size_t root = 0, vt = 0;
     uint16_t vtSize = 0;
     if (c.kind == kColNull || !layout(data, n, &root, &vt, &vtSize)) {
@@ -171,14 +171,14 @@ void resultColumn(sqlite3_context* ctx, const Column& c, const uint8_t* data, si
         return;
     }
     const size_t at = root + fo;
-    if (at >= n) {
+    if (at >= n || (hidden && hidden->covers(data + at))) {
         sqlite3_result_null(ctx);
         return;
     }
     if (c.kind == kColText || c.kind == kColBlob) {
         const uint8_t* p;
         uint32_t len;
-        if (!lengthPrefixed(data, n, at, &p, &len)) sqlite3_result_null(ctx);
+        if (!lengthPrefixed(data, n, at, &p, &len) || (hidden && hidden->covers(p))) sqlite3_result_null(ctx);
         else if (c.kind == kColText) sqlite3_result_text(ctx, reinterpret_cast<const char*>(p), int(len), SQLITE_TRANSIENT);
         else sqlite3_result_blob(ctx, p, int(len), SQLITE_TRANSIENT);
         return;

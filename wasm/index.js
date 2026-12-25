@@ -15,7 +15,13 @@ function queryOptions(options) {
   for(const key of ['timeoutMs','maxRows','maxRowsExamined','maxBytesRead','maxResultBytes'])
     if(options[key]!==undefined)integer(options[key],key);
   if(options.sandbox && options.bulk)throw new TypeError('Choose either sandbox or bulk');
+  if(options.readerKeys!==undefined)keyList(options.readerKeys,96,16,'reader key');
   return options;
+}
+function keyList(keys, size, most, what) {
+  if(!Array.isArray(keys) || !keys.length || keys.length>most)throw new TypeError(`Give 1 to ${most} ${what}s`);
+  for(const key of keys)if(bytes(key).length!==size)throw new TypeError(`A ${what} has ${size} bytes`);
+  return keys;
 }
 function join(parts) {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -42,6 +48,16 @@ function control(entries) {
     return join([h, data]);
   }));
 }
+function entries(data) {
+  const out = new Map(), view = new DataView(data.buffer, data.byteOffset, data.length);
+  for (let at = 0; at < data.length;) {
+    const n = view.getUint32(at + 2, true);
+    out.set(view.getUint16(at, true), data.subarray(at + 6, at + 6 + n));
+    at += 6 + n;
+  }
+  return out;
+}
+const u32 = data => new DataView(data.buffer, data.byteOffset, 4).getUint32(0, true);
 export class FlatSQLError extends Error {
   constructor(status, message) { super(message || `FlatSQL status ${status}`); this.name = 'FlatSQLError'; this.status = status; }
 }
@@ -178,6 +194,56 @@ export class FlatSQL {
     }));
     return this.#collect(this.#stream(opcode, request, options), options.maxResultBytes);
   }
+  // Encrypted records (SDS $FET): the engine does the encryption, the caller
+  // signs and checks signatures with ML-DSA-65.
+  async #sealed(op, input) {
+    this.#assertOpen();
+    const request = control(input);
+    try {
+      return await this.#withBytes(request, async p => {
+        const out = await this.#host.call('flatsql_alloc', 8);
+        if (!out) throw new FlatSQLError(-2);
+        let result = 0;
+        try {
+          const status = await this.#host.call('flatsql_sealed_record', op, p, request.length, out, out + 4);
+          const view = new DataView((await this.#host.read(out, 8)).buffer);
+          result = view.getUint32(0, true);
+          const answer = entries(result ? await this.#host.read(result, view.getUint32(4, true)) : new Uint8Array());
+          if (status < 0) throw new FlatSQLError(status, answer.has(9) ? `Encrypted record: ${decoder.decode(answer.get(9).slice())}` : undefined);
+          return { status, answer };
+        } finally {
+          if (result) await this.#host.call('flatsql_free', result);
+          await this.#host.call('flatsql_free', out);
+        }
+      });
+    } finally { request.fill(0); }
+  }
+  async sealRecord(type, record, { readers, signerKeyId, sign }) {
+    keyList(readers, 1216, 64, 'reader public key');
+    if (bytes(signerKeyId).length !== 32) throw new TypeError('signerKeyId is the SHA-256 of the signer public key');
+    if (typeof sign !== 'function') throw new TypeError('An encrypted record needs a signature');
+    const random = globalThis.crypto.getRandomValues(new Uint8Array(32 + 76 * readers.length));
+    try {
+      const { answer } = await this.#sealed(1, [[1, type], [2, bytes(record)], [3, join(readers)], [4, signerKeyId], [5, random]]);
+      const signature = bytes(await sign(answer.get(7).slice()));
+      if (signature.length !== 3309) throw new TypeError('An ML-DSA-65 signature has 3309 bytes');
+      const frame = answer.get(2).slice();
+      frame.set(signature, u32(answer.get(6)));
+      return frame;
+    } finally { random.fill(0); }
+  }
+  async openRecord(type, frame, readerKeys) {
+    const keys = join(keyList(readerKeys, 96, 16, 'reader key'));
+    try {
+      const { status, answer } = await this.#sealed(2, [[1, type], [2, bytes(frame)], [3, keys]]);
+      return status === 1 ? answer.get(2).slice() : null;
+    } finally { keys.fill(0); }
+  }
+  async inspectRecord(type, frame) {
+    const { answer } = await this.#sealed(3, [[1, type], [2, bytes(frame)]]);
+    const at = u32(answer.get(6));
+    return { signerKeyId: answer.get(4).slice(), readers: u32(answer.get(5)), signed: answer.get(7).slice(), signature: frame.slice(at, at + 3309) };
+  }
   query(request, options = {}) { bytes(request); return this.#stream(30, request, options); }
   async execute(request, options = {}) { return this.#collect(this.query(request, options), options.maxResultBytes); }
   async surface(options = {}) { return this.#collect(this.#stream(31, new Uint8Array(), options), options.maxResultBytes); }
@@ -226,7 +292,8 @@ export class FlatSQL {
     const pool = cls === 1 ? 0 : 1, first = pool ? this.#get(16) : 0;
     const count = this.#get(16 + pool * 4), base = this.#get(24 + pool * 4), stride = this.#get(32 + pool * 4);
     const capacity = this.#get(40 + pool * 4), ringSize = this.#get(48 + pool * 4);
-    if (request.length > capacity) throw new FlatSQLError(-8, 'Request exceeds the configured mailbox capacity');
+    const keys = op === 30 && options.readerKeys || [], head = keys.length ? 8 + 96 * keys.length : 0;
+    if (head + request.length > capacity) throw new FlatSQLError(-8, 'Request exceeds the configured mailbox capacity');
     let address = 0, slot = 0, queued = false, finished = false;
     const started = performance.now(), timeout = options.timeoutMs ?? 30000;
     const expired = () => options.signal?.aborted || (timeout > 0 && performance.now() - started >= timeout);
@@ -259,10 +326,14 @@ export class FlatSQL {
     };
     try {
       this.#u8.fill(0, h + 4, h + 448);
-      this.#u8.set(request, h + 448);
+      if (head) {
+        this.#view.setUint32(h + 448, head - 8, true); this.#view.setUint32(h + 452, 0, true);
+        keys.forEach((key, i) => this.#u8.set(key, h + 456 + 96 * i));
+      }
+      this.#u8.set(request, h + 448 + head);
       this.#view.setUint32(h + 16, op, true); this.#view.setUint32(h + 20, cls, true);
-      this.#view.setUint32(h + 24, (options.records ? 1 : 0) | (options.sandbox ? 2 : 0), true);
-      this.#view.setUint32(h + 28, request.length, true);
+      this.#view.setUint32(h + 24, (options.records ? 1 : 0) | (options.sandbox ? 2 : 0) | (head ? 4 : 0), true);
+      this.#view.setUint32(h + 28, head + request.length, true);
       for (const [off, value] of [[40, options.maxRowsExamined ?? 0], [48, options.maxBytesRead ?? 0],
         [56, options.maxRows ?? 0], [64, options.maxResultBytes ?? 16 * 1024 * 1024]])
         this.#view.setBigUint64(h + off, BigInt(value), true);
@@ -294,6 +365,7 @@ export class FlatSQL {
         // acknowledges cancellation before this slot can be reused.
         while (Atomics.load(this.#i32, state) !== 5 && !this.#host.faulted()) { read(); await pause(); }
       }
+      if (head) this.#u8.fill(0, h + 448, h + 448 + head);
       if (!this.#host.faulted()) Atomics.store(this.#i32, state, 0);
       this.#active.delete(active); done();
     }

@@ -171,6 +171,27 @@ FLATSQL_EXPORT("flatsql_free")          void    flatsql_free(void* p);          
 FLATSQL_EXPORT("flatsql_record_request") int32_t flatsql_record_request(
     int32_t opcode, const uint8_t* frames, int32_t size, const uint8_t* metadata, int32_t metadataSize, uint8_t** output, uint32_t* outLen);
 
+/* Encrypted records (SDS $FET, flatsql/sealed_record.h). Input and output are
+ * control TLVs; tag 1 of the input names a registered type with a "#" file
+ * identifier ("EPM_SEALED"). The host supplies random bytes and does the
+ * ML-DSA-65 work. Nothing is stored. OPEN wipes the keys in its input. The
+ * caller frees *output with flatsql_free.
+ *   SEAL    in  2 plain record, 3 readers' public keys (1216 bytes each),
+ *               4 SHA-256 of the signer's public key, 5 random bytes (32, and
+ *               76 for each reader)
+ *           out 2 frame with a zero signature, 6 u32 offset of the signature
+ *               in it, 7 bytes to sign
+ *   OPEN    in  2 frame, 3 reader keys (96 bytes each)
+ *           out 2 plain record behind its length. Returns 1, or 0 and no
+ *               output when no key opens it
+ *   INSPECT in  2 frame
+ *           out 4 SHA-256 of the signer's public key, 5 u32 readers, 6 u32
+ *               offset of the signature, 7 bytes that were signed
+ * On FLATSQL_E_ARG, *output may hold tag 9: the reason. */
+enum { FLATSQL_SEALED_SEAL = 1, FLATSQL_SEALED_OPEN = 2, FLATSQL_SEALED_INSPECT = 3 };
+FLATSQL_EXPORT("flatsql_sealed_record") int32_t flatsql_sealed_record(
+    int32_t op, uint8_t* input, int32_t size, uint8_t** output, uint32_t* outLen);
+
 #ifdef __cplusplus
 }
 #endif

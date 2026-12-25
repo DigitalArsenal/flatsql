@@ -1,5 +1,6 @@
 #include "flatsql/record_search.h"
 #include "flatsql/record_buffer.h"
+#include "flatsql/sealed_record.h"
 #include <flatbuffers/reflection.h>
 #include <algorithm>
 #include <cstring>
@@ -93,6 +94,7 @@ bool schemaLayoutValid(const reflection::Schema& schema) {
 
 class SearchText {
     const reflection::Schema& schema;
+    const sealed::Hidden* hidden;
     std::ostringstream text;
     size_t visits = 0;
     bool good = true;
@@ -128,8 +130,10 @@ class SearchText {
     }
     void value(reflection::BaseType base, int index, const uint8_t* data, unsigned depth) {
         if (!visit(depth)) return;
+        if (hidden && hidden->covers(data)) return;
         if (base == reflection::String) {
             const auto* string = reinterpret_cast<const flatbuffers::String*>(indirect(data));
+            if (hidden && hidden->covers(string->c_str())) return;
             if (string->size() > maxBytes || text.tellp() + std::streamoff(string->size()) > std::streamoff(maxBytes)) {
                 good = false; return;
             }
@@ -161,8 +165,7 @@ class SearchText {
         const auto* table = reinterpret_cast<const flatbuffers::Table*>(data);
         for (const auto* field : *definition.fields()) {
             if (!good) return;
-            if ((field->attributes() && field->attributes()->LookupByKey("encrypted")) ||
-                (field->name() && field->name()->size() && field->name()->Get(0) == '_')) continue;
+            if (field->name() && field->name()->size() && field->name()->Get(0) == '_') continue;
             const auto* address = definition.is_struct() ? data + field->offset() : table->GetAddressOf(field->offset());
             if (!address) continue;
             const auto& type = *field->type();
@@ -195,7 +198,7 @@ class SearchText {
         }
     }
 public:
-    explicit SearchText(const reflection::Schema& schema) : schema(schema) {
+    SearchText(const reflection::Schema& schema, const sealed::Hidden* hidden) : schema(schema), hidden(hidden) {
         text.imbue(std::locale::classic());
         text.precision(std::numeric_limits<double>::max_digits10);
     }
@@ -218,12 +221,21 @@ bool reflectedRecordSearchText(const uint8_t* binarySchema, size_t schemaLength,
     flatbuffers::Verifier schemaVerifier(binarySchema, schemaLength, maxDepth, maxVisits);
     if (!reflection::VerifySchemaBuffer(schemaVerifier)) return fail("Invalid binary search schema");
     const auto* schema = reflection::GetSchema(binarySchema);
-    if (!schema->file_ident() || fileId.size() != 4 || schema->file_ident()->str() != fileId)
+    std::string plainId = fileId;
+    const bool encrypted = fileId.size() == 4 && fileId[0] == '#';
+    if (encrypted) plainId[0] = '$';
+    if (!schema->file_ident() || fileId.size() != 4 || schema->file_ident()->str() != plainId)
         return fail("Binary search schema identifier differs from registered table");
     if (!schemaLayoutValid(*schema)) return fail("Unsupported binary search schema layout");
     if (!record || recordLength < 8 || recordLength > maxBytes) return fail("Search record exceeds bounds");
     const bool prefixed = recordRootOffset(record, recordLength,
         reinterpret_cast<const uint8_t*>(fileId.data())) != 0;
+    sealed::Frame parts;
+    if (encrypted) {
+        if (!prefixed || sealed::parse(reinterpret_cast<const uint8_t*>(fileId.data()), record + 4, recordLength - 4, &parts))
+            return fail("Invalid encrypted record");
+        recordLength = 4 + parts.recordLen;
+    }
     // A compiler-emitted size prefix participates in alignment. An external
     // transport length around a bare FlatBuffer does not. Verify each supported
     // framing form against its original alignment origin before extracting.
@@ -233,7 +245,7 @@ bool reflectedRecordSearchText(const uint8_t* binarySchema, size_t schemaLength,
     if (std::memcmp(record + 4, fileId.data(), 4) != 0) return fail("Record identifier differs from search schema");
     if (!verified && !flatbuffers::Verify(*schema, *schema->root_table(), record, recordLength, maxDepth, maxVisits))
         return fail("Invalid FlatBuffer search record");
-    if (!SearchText(*schema).read(record, output)) return fail("Search extraction exceeded its traversal or text limit");
+    if (!SearchText(*schema, encrypted ? &parts.hidden : nullptr).read(record, output)) return fail("Search extraction exceeded its traversal or text limit");
     return true;
 }
 }

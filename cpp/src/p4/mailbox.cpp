@@ -20,6 +20,7 @@
 #include "checkpoint.h"
 #include "car.h"
 #include "sql_bridge.h"
+#include "flatsql/sealed_record.h"
 
 namespace flatsql {
 namespace p4 {
@@ -756,9 +757,26 @@ void writerLoop(Engine* e, uint32_t wi) {
 }
 
 // ---- lanes ------------------------------------------------------------------------------------------
+// The reader keys at the front of a keyed request, gone when the op ends.
+struct SlotKeys {
+    uint8_t* at = nullptr;
+    size_t n = 0;
+    bool valid = true;
+    SlotKeys(uint8_t* req, size_t len, uint32_t flags, uint32_t op) {
+        if (!(flags & FLATSQL_SLOT_KEYED)) return;
+        const size_t want = len >= 8 ? ld32(req) : SIZE_MAX;
+        valid = op == FLATSQL_OPC_SQL && want <= flatsql::sealed::kMaxReaderKeys * flatsql::sealed::kReaderKeySize && want <= len - 8;
+        at = req;
+        n = valid ? 8 + want : len;
+    }
+    ~SlotKeys() { if (n) flatsql::sealed::wipe(at, n); }
+};
+
 void runSlot(P4Lane* L, uint32_t slot) {
     Engine* e = L->e;
     SlotHeader* h = e->slot(slot);
+    const uint32_t flags = h->flags;
+    const SlotKeys keys(e->slotReq(slot), std::min<size_t>(h->reqLen, e->reqBytes[1]), e->poolOf(slot) == 1 ? flags : 0, h->op);
     L->slot = slot;
     L->h = h;
     L->req = e->slotReq(slot);
@@ -805,8 +823,12 @@ void runSlot(P4Lane* L, uint32_t slot) {
     if (op == FLATSQL_OPC_SQL || op == FLATSQL_OPC_SURFACE) {
         e->bump(kStSqlStatements);
         if (op == FLATSQL_OPC_SQL) {
-            const uint8_t* data = L->req;
-            size_t size = L->reqLen;
+            if (!keys.valid) {
+                respondEmpty(L, {}, FLATSQL_E_ARG, "malformed reader keys");
+                return;
+            }
+            const uint8_t* data = L->req + keys.n;
+            size_t size = L->reqLen - keys.n;
             if (size >= 12 && flatbuffers::ReadScalar<uint32_t>(data) == size - 4 &&
                 !std::memcmp(data + 8, "$QRP", 4)) { data += 4; size -= 4; }
             flatbuffers::Verifier verifier(data, size, 64, 1000000, false);
@@ -835,6 +857,10 @@ void runSlot(P4Lane* L, uint32_t slot) {
             req.flags = h->flags & (FLATSQL_SLOT_RAW | FLATSQL_SLOT_SANDBOX);
             req.maxResultRows = L->maxResultRows;
             req.maxResultBytes = L->maxResultBytes;
+            if (keys.n) {
+                req.keys = keys.at + 8;
+                req.keysLen = uint32_t(keys.n - 8);
+            }
             status = p4sql_exec(L, &req);
         } else {
             status = p4sql_surface(L);

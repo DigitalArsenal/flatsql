@@ -134,6 +134,34 @@ Convert separately with flatc-wasm or generated SDS bindings. Private packed
 control messages configure memory and files; they do not carry a second public
 record or SQL result format.
 
+## Encrypted records
+
+Any record can be stored encrypted for one or more readers, beside records in
+the clear. The format is SDS `$FET` (X25519 and ML-KEM-768, AES-256-GCM,
+ML-DSA-65); the engine is its implementation on every host.
+
+- An encrypted `$EPM` is a type of its own. Register it with the same schema as
+  `{name: 'EPM_SEALED', fileIdentifier: '#EPM', bfbs}`. Neither type accepts the
+  other's records. If the schema's root table marks fields `(encrypted)`, those
+  are encrypted, in nested tables too; if it marks none, every field is.
+- `sealRecord(type, record, {readers, signerKeyId, sign})` returns the encrypted
+  frame. `readers` are 1 to 64 public keys of 1,216 bytes. `sign` signs the bytes
+  it is given with ML-DSA-65. A record grows by about 4.8 KB for one reader and
+  1.25 KB for each further one.
+- `query(request, {readerKeys})` runs one query with the reader's own keys (96
+  bytes each, at most 16). Records encrypted for one of them are read, filtered,
+  sorted, searched and returned as if they were in the clear. Encrypted fields of
+  all other records are NULL. Nothing that is decrypted reaches the store or its
+  indexes, and the engine wipes the keys when the query ends. Such a query opens
+  each record it examines, about 0.1 ms each, so narrow it with a readable field
+  or a limit when a type holds many.
+- `openRecord(type, frame, readerKeys)` returns one record in the clear, or null.
+- `inspectRecord(type, frame)` returns the signer's key id, the signature and the
+  bytes it covers. The engine checks that a frame is whole; the caller checks the
+  signature.
+- Native hosts set `FLATSQL_SLOT_KEYED` for the query and call
+  `flatsql_sealed_record` for the rest.
+
 ## Geometry
 
 Geometry arguments are canonical SDS GJN (`$GJN`, root `GJN`) FlatBuffers,

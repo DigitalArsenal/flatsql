@@ -33,6 +33,27 @@ export interface QueryOptions {
   bulk?: boolean;
   /** SELECT _data returns unchanged size-prefixed records. */
   records?: boolean;
+  /**
+   * The reader's own encryption keys (X25519 key and ML-KEM-768 seed, 96 bytes
+   * each, at most 16), for this one query. Records encrypted for one of them are
+   * read as if they were in the clear; in the others the encrypted fields are NULL.
+   */
+  readerKeys?: Uint8Array[];
+}
+export interface SealOptions {
+  /** Public keys of 1 to 64 readers: X25519 and ML-KEM-768, 1216 bytes each. */
+  readers: Uint8Array[];
+  /** SHA-256 of the signer's ML-DSA-65 public key. */
+  signerKeyId: Uint8Array;
+  /** Signs the given bytes with ML-DSA-65 (empty context). */
+  sign: (message: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+}
+export interface SealedRecord {
+  signerKeyId: Uint8Array;
+  readers: number;
+  /** The bytes the signature covers. */
+  signed: Uint8Array;
+  signature: Uint8Array;
 }
 export interface BinarySchema {
   name: string;
@@ -67,6 +88,16 @@ export class FlatSQL {
   /** QRP request in; chunks of a size-prefixed QRP result stream out. */
   query(request: Uint8Array, options?: QueryOptions): AsyncGenerator<Uint8Array>;
   execute(request: Uint8Array, options?: QueryOptions): Promise<Uint8Array>;
+  /**
+   * Encrypt a record for its readers. The type is the standard's encrypted type,
+   * registered with registerSchema as "EPM_SEALED" with file identifier "#EPM".
+   * Returns the size-prefixed encrypted record to ingest or send.
+   */
+  sealRecord(type: string, record: Uint8Array, options: SealOptions): Promise<Uint8Array>;
+  /** The size-prefixed record in the clear, or null when none of the keys opens it. */
+  openRecord(type: string, frame: Uint8Array, readerKeys: Uint8Array[]): Promise<Uint8Array | null>;
+  /** Who signed an encrypted record, and what to check the signature against. */
+  inspectRecord(type: string, frame: Uint8Array): Promise<SealedRecord>;
   surface(options?: QueryOptions): Promise<Uint8Array>;
   setQuota(bytes: number): Promise<void>;
   close(): Promise<void>;

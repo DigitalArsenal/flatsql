@@ -2,7 +2,7 @@
 
 FlatSQL 3.12 has one public C ABI: `include/flatsql/flatsql.h`.
 Build the `flatsql` static library with CMake and the pinned DigitalArsenal
-FlatBuffers checkout at `8af3053eb8400de4a0a654805b8257e93fae3a8e`.
+FlatBuffers checkout at `ef8c55514ba5fe552cb67e1c1679a54118019ec8`.
 
 ```sh
 cmake -S cpp -B cpp/build -DFLATBUFFERS_DIR=/path/to/flatbuffers -DCMAKE_BUILD_TYPE=Release

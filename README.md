@@ -31,6 +31,10 @@ parameters. Results are a stream of size-prefixed SDS QRP pages. Request
 `{ records: true }` with `SELECT _data` to return the original record frames.
 Stream chunks can split frames; consume the four-byte lengths when framing.
 
+Records can be encrypted for chosen readers with post-quantum keys. A query that
+carries a reader's key sees them as if they were in the clear; any other query
+sees NULL. See [Encrypted records](docs/API-3.12.md#encrypted-records).
+
 Use the canonical [SDS GJN schema](https://github.com/DigitalArsenal/spacedatastandards.org)
 for geometry. For example, a QRP request containing
 `SELECT _data FROM GJN WHERE geo_contains(_data, 40.75, -73.98)` filters binary

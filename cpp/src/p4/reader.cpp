@@ -3650,6 +3650,18 @@ void p4_lane_set_sql_state(P4Lane* lane, void* state) {
     if (lane) lane->sqlState = state;
 }
 
+int32_t p4_record_epoch(P4Lane* lane, const char* type, const uint8_t* frame, uint32_t n, int64_t* seconds) {
+    for (size_t i = 0; lane && type && i < lane->specRefs.size(); i++) {
+        if (lane->typeNames[i] != type) continue;
+        flatsql::ps::Extracted x;
+        uint8_t scratch[2048];
+        lane->specRefs[i]->tc.extract(frame, n, &x, scratch, sizeof scratch);
+        *seconds = x.epochSec;
+        return x.hasEpoch ? 1 : 0;
+    }
+    return 0;
+}
+
 int32_t p4_types(P4Lane* lane, const P4TypeInfo** out, uint32_t* n) {
     if (!lane || !out || !n) return FLATSQL_E_ARG;
     lane->specRefs.clear();

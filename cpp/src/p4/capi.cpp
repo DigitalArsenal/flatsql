@@ -7,6 +7,7 @@
 
 #include "flatsql/flatsql.h"
 #include "internal.h"
+#include "flatsql/sealed_record.h"
 
 namespace {
 P4Engine* gEngine = nullptr;
@@ -133,6 +134,91 @@ FLATSQL_EXPORT("flatsql_alloc") void* flatsql_alloc(int32_t n) {
 }
 
 FLATSQL_EXPORT("flatsql_free") void flatsql_free(void* p) { std::free(p); }
+
+FLATSQL_EXPORT("flatsql_sealed_record") int32_t flatsql_sealed_record(
+    int32_t op, uint8_t* input, int32_t size, uint8_t** output, uint32_t* outLen) {
+    using namespace flatsql::p4;
+    namespace sealed = flatsql::sealed;
+    if (!output || !outLen || !input || size < 0) return FLATSQL_E_ARG;
+    *output = nullptr;
+    *outLen = 0;
+    if (!gEngine || gEngine->stopping.load(std::memory_order_acquire)) return FLATSQL_E_STOPPED;
+    std::vector<uint8_t> out;
+    const auto finish = [&](int32_t status) {
+        auto* bytes = static_cast<uint8_t*>(std::malloc(out.size() ? out.size() : 1));
+        if (bytes && !out.empty()) std::memcpy(bytes, out.data(), out.size());
+        if (op == FLATSQL_SEALED_OPEN && !out.empty()) sealed::wipe(out.data(), out.size());
+        if (!bytes) return int32_t(FLATSQL_E_NOMEM);
+        *output = bytes;
+        *outLen = uint32_t(out.size());
+        return status;
+    };
+    const auto refuse = [&](const char* why) {
+        out.clear();
+        tlvPut(out, 9, why, uint32_t(std::strlen(why)));
+        return finish(FLATSQL_E_ARG);
+    };
+    std::vector<Tlv> tags;
+    std::string name;
+    if (!tlvParse(input, size_t(size), &tags) || !tlvText(tags, 1, &name)) return refuse("malformed request");
+    std::shared_ptr<const Spec> spec;
+    if (Type* t = gEngine->findType(name)) spec = t->spec();
+    if (!spec || !sealed::sealedType(spec->tc.fid())) return refuse("not a registered type of encrypted records");
+    const std::vector<uint8_t>& bfbs = spec->tc.bfbs();
+    const Tlv* record = tlvFind(tags, 2);
+    const Tlv* keys = tlvFind(tags, 3);
+    struct InputKeys {   // the reader's keys do not outlive the call
+        uint8_t* at;
+        size_t n;
+        ~InputKeys() { if (n) sealed::wipe(at, n); }
+    } inputKeys{keys ? input + (keys->v - input) : nullptr, keys && op == FLATSQL_SEALED_OPEN ? keys->n : 0};
+    if (!record) return refuse("no record");
+    if (op == FLATSQL_SEALED_SEAL) {
+        const Tlv* signer = tlvFind(tags, 4);
+        const Tlv* random = tlvFind(tags, 5);
+        if (!keys || !signer || signer->n != 32 || !random) return refuse("readers, signer and random bytes are needed");
+        const uint8_t plain[4] = {'$', spec->tc.fid()[1], spec->tc.fid()[2], spec->tc.fid()[3]};
+        const size_t skip = flatsql::recordRootOffset(record->v, record->n, plain);
+        std::vector<uint8_t> frame;
+        size_t signatureAt = 0;
+        const char* why = sealed::seal(record->v + skip, record->n - skip, bfbs.data(), bfbs.size(), keys->v, keys->n,
+                                       signer->v, random->v, random->n, &frame, &signatureAt);
+        if (why) return refuse(why);
+        const int32_t valid = spec->tc.checkFrame(frame.data(), frame.size());
+        if (valid) return refuse(valid == FLATSQL_REJ_FRAME_SIZE ? "record too large" : "sealed record does not verify");
+        sealed::Frame f;
+        if (sealed::parse(spec->tc.fid(), frame.data() + 4, frame.size() - 4, &f)) return FLATSQL_E_INTERNAL;
+        const std::string message = sealed::signedMessage(f);
+        uint8_t at[4];
+        st32(at, uint32_t(signatureAt));
+        tlvPut(out, 2, frame.data(), uint32_t(frame.size()));
+        tlvPut(out, 6, at, 4);
+        tlvPut(out, 7, message.data(), uint32_t(message.size()));
+        return finish(FLATSQL_OK);
+    }
+    if (op != FLATSQL_SEALED_OPEN && op != FLATSQL_SEALED_INSPECT) return refuse("unknown operation");
+    if (record->n < 12 || spec->tc.checkFrame(record->v, record->n)) return refuse("not a valid encrypted record");
+    sealed::Frame f;
+    if (sealed::parse(spec->tc.fid(), record->v + 4, record->n - 4, &f)) return refuse("not a valid encrypted record");
+    if (op == FLATSQL_SEALED_INSPECT) {
+        const std::string message = sealed::signedMessage(f);
+        uint8_t n[4], at[4];
+        st32(n, f.readers);
+        st32(at, uint32_t(f.signature - record->v));
+        tlvPut(out, 4, f.signer, 32);
+        tlvPut(out, 5, n, 4);
+        tlvPut(out, 6, at, 4);
+        tlvPut(out, 7, message.data(), uint32_t(message.size()));
+        return finish(FLATSQL_OK);
+    }
+    sealed::ReaderKeys reader;
+    if (!keys || !keys->n || !reader.set(keys->v, keys->n)) return refuse("reader keys");
+    std::vector<uint8_t> plain;
+    if (!sealed::open(f, reader, bfbs.data(), bfbs.size(), &plain)) return 0;
+    tlvPut(out, 2, plain.data(), uint32_t(plain.size()));
+    sealed::wipe(plain.data(), plain.size());
+    return finish(1);
+}
 
 FLATSQL_EXPORT("flatsql_record_request") int32_t flatsql_record_request(
     int32_t opcode, const uint8_t* frames, int32_t size, const uint8_t* metadata, int32_t metadataSize, uint8_t** output, uint32_t* outLen) {

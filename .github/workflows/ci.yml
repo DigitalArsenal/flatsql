@@ -38,7 +38,7 @@ jobs:
       - name: Fetch pinned FlatBuffers
         run: |
           git clone --no-checkout https://github.com/DigitalArsenal/flatbuffers.git "$FLATBUFFERS_DIR"
-          git -C "$FLATBUFFERS_DIR" checkout 8af3053eb8400de4a0a654805b8257e93fae3a8e
+          git -C "$FLATBUFFERS_DIR" checkout ef8c55514ba5fe552cb67e1c1679a54118019ec8
       - name: Run short real-engine E2Es
         run: bash scripts/ci-e2e.sh
       - name: Cache Chromium headless shell

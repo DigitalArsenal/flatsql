@@ -543,7 +543,7 @@ bool dataStream(LaneState* ls, const P4SqlRequest* req, Out& out, int32_t* statu
     std::string err;
     if (resolveRelation(ls, name, &rel, &err) != 1) return false;
     const TypeEntry* t = typeByName(ls, rel.type);
-    if (!t) return false;
+    if (!t || (t->sealed() && req->keysLen)) return false;   // opened records take the SQL path
     RelScan scan;
     int32_t rc = scan.open(ls, *t, rel, ScanArgs());
     std::vector<Cell> cells(1);
@@ -675,7 +675,10 @@ extern "C" int32_t p4sql_exec(P4Lane* lane, const P4SqlRequest* req) {
         ls->cur = &st;
         sqlite3_stmt* s = nullptr;
         std::vector<rb1::Cell> params;
-        if (!scope.ok()) {
+        if (!st.keys.set(req->keys, req->keysLen)) {
+            status = FLATSQL_E_ARG;
+            msg = "malformed reader keys";
+        } else if (!scope.ok()) {
             status = FLATSQL_E_NOMEM;
             msg = "sandbox heap unavailable";
         } else if (!flatsql::query::parameters(req->params, req->paramsLen, &params)) {

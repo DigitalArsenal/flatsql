@@ -30,6 +30,7 @@
 #define FLATSQL_TYPECFG_EXTRACT_H
 
 #include "flatsql/record_buffer.h"
+#include "flatsql/sealed_record.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -143,6 +144,12 @@ private:
     struct Path {
         std::vector<Step> steps;
     };
+    // A record to read. What an encrypted one hides counts as absent.
+    struct Root {
+        const uint8_t* at = nullptr;
+        const sealed::Hidden* hidden = nullptr;
+        bool hides(const void* p) const { return hidden && hidden->covers(p); }
+    };
     enum AltKind : uint8_t {
         kAltEpochStr, kAltEpochF64Floor, kAltEpochI64s, kAltEpochI64ms,
         kAltColU64Pos, kAltColStr, kAltColEnum,
@@ -157,13 +164,13 @@ private:
     std::string compile(const std::string& rules);
     std::string resolve(const std::string& text, Path* out) const;
     // Walks a path to its leaf table and field address. Returns false when absent.
-    bool leaf(const uint8_t* root, const Path& p, const uint8_t** table, const Step** last) const;
-    bool present(const uint8_t* root, const Path& p) const;
-    bool readString(const uint8_t* root, const Path& p, const uint8_t** s, size_t* n) const;
-    bool readU64(const uint8_t* root, const Path& p, uint64_t* v) const;
-    bool readI64(const uint8_t* root, const Path& p, int64_t* v) const;
-    bool readF64(const uint8_t* root, const Path& p, double* v) const;
-    bool readEnumName(const uint8_t* root, const Path& p, const uint8_t** s, size_t* n,
+    bool leaf(const Root& root, const Path& p, const uint8_t** table, const Step** last) const;
+    bool present(const Root& root, const Path& p) const;
+    bool readString(const Root& root, const Path& p, const uint8_t** s, size_t* n) const;
+    bool readU64(const Root& root, const Path& p, uint64_t* v) const;
+    bool readI64(const Root& root, const Path& p, int64_t* v) const;
+    bool readF64(const Root& root, const Path& p, double* v) const;
+    bool readEnumName(const Root& root, const Path& p, const uint8_t** s, size_t* n,
                       uint8_t* scratch, size_t scratchLen) const;
 
     std::string schemaName_;

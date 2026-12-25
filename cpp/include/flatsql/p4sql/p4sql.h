@@ -29,6 +29,7 @@ typedef struct P4SqlRequest {
     const uint8_t* params; uint32_t paramsLen;   /* verified QRP request payload, with typed PARAMETERS */
     uint32_t flags;                              /* FLATSQL_SLOT_RAW | FLATSQL_SLOT_SANDBOX */
     uint64_t maxResultRows, maxResultBytes;      /* 0 = none */
+    const uint8_t* keys; uint32_t keysLen;       /* reader keys: encrypted records they open are read as plain ones */
 } P4SqlRequest;
 int32_t p4sql_global_init(void);                      /* in flatsql_init, before sqlite3_initialize: installs the per-lane allocators */
 int32_t p4sql_lane_init(P4Lane* lane);                /* on the lane thread at lane start: SQL connection + vtab modules */

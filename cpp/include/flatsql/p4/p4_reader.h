@@ -22,6 +22,10 @@ enum { FLATSQL_OP_EQ = 1, FLATSQL_OP_NE, FLATSQL_OP_LT, FLATSQL_OP_LE, FLATSQL_O
        FLATSQL_OP_IN, FLATSQL_OP_NOTNULL };
 #define FLATSQL_SLOT_RAW 1u
 #define FLATSQL_SLOT_SANDBOX 2u
+/* Op 30 only. The request starts with u32 key bytes, u32 0 and that many bytes
+ * of reader keys (96 each, sealed_record.h); the $QRP follows. The engine wipes
+ * the keys in the slot when the statement ends. */
+#define FLATSQL_SLOT_KEYED 4u
 
 typedef struct P4Value { uint8_t type; int64_t i; double d; const uint8_t* s; uint32_t n; } P4Value; /* RB1 cell type 0..4 */
 typedef struct P4Pred { uint8_t field, op; uint16_t nvals; const P4Value* vals; } P4Pred;
@@ -84,6 +88,8 @@ int32_t   p4_feed_sources(P4Lane* lane, const char* type, const char* const** ou
                                                                the type has, records or none (relation names, C-43 B3) */
 int64_t   p4_visible_through(P4Engine* e, const char* type);
 int32_t   p4_report_hidden_once(P4Lane* lane, const char* type);
+/* The epoch the type's rules read in a record behind its length: 1, or 0 for none. */
+int32_t   p4_record_epoch(P4Lane* lane, const char* type, const uint8_t* frame, uint32_t n, int64_t* seconds);
 int64_t   p4_type_rows(P4Lane* lane, const char* type);   /* the type's records (copies once, as a scan returns
                                                                them); -1 for an unknown type */
 uint64_t  p4_lane_heap_cap(P4Lane* lane);            /* v2, C-18: slot sandbox heap cap (tag 48, else default) */
